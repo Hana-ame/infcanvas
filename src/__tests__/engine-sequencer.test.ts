@@ -46,7 +46,7 @@ describe('Sequencer（WebSocket 权威）+ SequencerClient 副本', () => {
       await expect(c1.send('hack', {})).rejects.toThrow(/白名单/);
       await expect(c1.send('spawn', {}, 'NOPE')).rejects.toThrow(/未知 shard/);
 
-      seq.step();
+      await seq.step();
       await c1.waitForFrame(0);
       await c2.waitForFrame(0);
       expect(c1.checks.at(-1)!.ok).toBe(true);
@@ -59,9 +59,9 @@ describe('Sequencer（WebSocket 权威）+ SequencerClient 副本', () => {
       c2.close();
       const ack4 = await c1.send('spawn', { name: 'z' }, 'A');
       expect(ack4.tick).toBe(1);
-      seq.step(); // tick 1
+      await seq.step(); // tick 1
       await c1.waitForFrame(1);
-      seq.step(); // tick 2
+      await seq.step(); // tick 2
       await c1.waitForFrame(2);
       expect(seq.tick).toBe(3);
       expect(c1.checks.at(-1)!.ok).toBe(true);
@@ -73,7 +73,7 @@ describe('Sequencer（WebSocket 权威）+ SequencerClient 副本', () => {
       expect(c2b.replica.stateHash()).toBe(seq.authoritative.stateHash());
       const ack5 = await c2b.send('pulse', { text: 'back', to: 'A' }, 'B');
       expect(ack5.tick).toBe(3);
-      seq.step(); // tick 3
+      await seq.step(); // tick 3
       await c2b.waitForFrame(3);
       await c1.waitForFrame(3);
       expect(c2b.checks.map((c) => c.ok)).toEqual([true]);

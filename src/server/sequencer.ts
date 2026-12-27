@@ -1,15 +1,21 @@
 /**
- * server/sequencer.ts —— 网络 Sequencer 原型（权威服务器 + 副本客户端）。给分布式逻辑引擎接上网络：
+ * server/sequencer.ts —— 网络 Sequencer（权威服务器 + 副本客户端）。给分布式逻辑引擎接上网络：
  *
  * 职责（对应 docs/REWRITE_ENGINE.md §6 的「真分布式落点」）：
  *  - 定序：客户端上行 `{t:'cmd', type, args, target?}` → 服务器分配 (tick = 当前待跑 tick, seq = 单调递增) →
- *    submit 进 Cluster 的命令队列 → 下一个 step() 按 (tick, seq) 全序应用，append-only 进 commandLog；
+ *    submit 进权威后端的命令队列 → 下一个 step() 按 (tick, seq) 全序应用，append-only 进 commandLog；
  *  - 广播：每个 tick 结束广播 `{t:'frame', tick, dt, commands, hashes, hash}`（commands = 该 tick 应用的全部命令）；
  *  - 重连 / 迟加入：新连接（含重连）立即收 `{t:'snapshot', dt, snapshot: ClusterSnapshot, hashes}`（全量 state + pending +
  *    commandLog），然后接着收后续 frame —— 客户端从快照起跑本地副本 Cluster，把 frame.commands 逐 tick 喂进去，
  *    用 compareHashes(本地副本 hashes, 帧里的 hashes) 对账：同 seed + 同命令 ⇒ 副本与权威逐位一致。
  *
- * 测试模式：autoTick:false 时不起定时器，由测试显式调 seq.step()（无时序抖动，确定性可断言）。
+ * 权威后端（三选一，同一套协议 / 帧格式 / 客户端不变）：
+ *  - shards      ：进程内 Cluster（单线程，最轻；测试 / 小规模）
+ *  - workerShards：WorkerCluster（每个 shard 一个 worker 线程：本机多核并行算）
+ *  - remoteShards：RemoteCluster（每个 shard 一个独立进程，TCP 连接：分布式演算，可跨机部署）
+ * 分布式后端是异步的：step() 返回 Promise；tick 与 snapshot 互斥串行（快照不会取到半路状态）。
+ *
+ * 测试模式：autoTick:false 时不起定时器，由测试显式 await seq.step()（无时序抖动，确定性可断言）。
  */
 import { createServer, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -22,15 +28,36 @@ import {
   type ShardSpec,
   type TickCommand,
 } from '../engine';
+import { WorkerCluster, type WorkerShardSpec } from './cluster-worker';
+import { RemoteCluster, type RemoteShardSpec } from './remote-cluster';
+
+/** Sequencer 的权威后端（进程内 Cluster / 线程分片 WorkerCluster / 进程分片 RemoteCluster 都满足） */
+export interface SequencerAuthority {
+  readonly currentTick: number;
+  readonly shardIds: readonly string[];
+  hasShard(id: string): boolean;
+  submit(cmd: TickCommand): void;
+  tick(dt: number): void | Promise<void>;
+  hashes(): ClusterHashes;
+  stateHash(): string;
+  snapshot(): ClusterSnapshot | Promise<ClusterSnapshot>;
+  appliedCommands(): readonly TickCommand[];
+  terminate?(): Promise<void>;
+}
 
 export interface SequencerOptions {
   seed: number;
-  shards: readonly ShardSpec[];
+  /** 进程内 Cluster 的 shard 规格（shards / workerShards / remoteShards 三选一） */
+  shards?: readonly ShardSpec[];
+  /** 分布式后端 ①（多核）：每个 shard 一个 worker 线程；Sequencer 负责起停 */
+  workerShards?: readonly WorkerShardSpec[];
+  /** 分布式后端 ②（多进程 / 跨机）：每个 shard 一个独立进程（先由 spawnShardProcesses 或独立部署起好，TCP 连过去） */
+  remoteShards?: readonly RemoteShardSpec[];
   /** 每 tick 的 dt（秒），缺省 0.1 */
   dt?: number;
   /** 实时循环间隔（毫秒），缺省 100（仅 autoTick=true 用） */
   tickMs?: number;
-  /** 是否自动按 tickMs 跑 tick（缺省 true；测试设 false 手动 step()） */
+  /** 是否自动按 tickMs 跑 tick（缺省 true；测试设 false 手动 await step()） */
   autoTick?: boolean;
   /** 监听端口，缺省 0（随机空闲端口） */
   port?: number;
@@ -63,7 +90,7 @@ function clone<T>(v: T): T {
 
 export class Sequencer {
   readonly dt: number;
-  private readonly cluster: Cluster;
+  private readonly authority: SequencerAuthority;
   private readonly http: HttpServer;
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<WebSocket>();
@@ -72,10 +99,13 @@ export class Sequencer {
   private timer: ReturnType<typeof setInterval> | null = null;
   private _port = 0;
   private _lastError: Error | null = null;
+  /** tick / snapshot 串行队列（分布式后端是异步的：必须互斥，快照不能取到半路状态） */
+  private taskQueue: Promise<unknown> = Promise.resolve();
+  private pendingTasks = 0;
   readonly lastFrame: { current: SequencerFrame | null } = { current: null };
 
-  private constructor(cluster: Cluster, opts: SequencerOptions) {
-    this.cluster = cluster;
+  private constructor(authority: SequencerAuthority, opts: SequencerOptions) {
+    this.authority = authority;
     this.dt = opts.dt ?? 0.1;
     this.allow = opts.allowCommands ? new Set(opts.allowCommands) : null;
     this.http = createServer((_req, res) => {
@@ -86,23 +116,38 @@ export class Sequencer {
     this.wss.on('connection', (ws) => this.onConnection(ws));
   }
 
-  /** 起一个权威 Sequencer（监听端口）；port=0 时取系统分配的空闲端口 */
+  /**
+   * 起一个权威 Sequencer（监听端口）；port=0 时取系统分配的空闲端口。
+   * 权威后端按 shards（进程内）/ workerShards（线程）/ remoteShards（独立进程）三选一。
+   */
   static async start(opts: SequencerOptions): Promise<Sequencer> {
-    const cluster = Cluster.create({ seed: opts.seed, shards: opts.shards });
-    const seq = new Sequencer(cluster, opts);
-    await new Promise<void>((resolve, reject) => {
-      seq.http.once('error', reject);
-      seq.http.listen(opts.port ?? 0, '127.0.0.1', () => resolve());
-    });
+    const modes = [opts.shards, opts.workerShards, opts.remoteShards].filter((x) => x !== undefined).length;
+    if (modes !== 1) {
+      throw new Error('Sequencer.start 需要且只能给 shards（进程内）/ workerShards（线程）/ remoteShards（独立进程）之一');
+    }
+    let authority: SequencerAuthority;
+    if (opts.workerShards) authority = await WorkerCluster.create({ seed: opts.seed, shards: opts.workerShards });
+    else if (opts.remoteShards) authority = await RemoteCluster.create({ seed: opts.seed, shards: opts.remoteShards });
+    else authority = Cluster.create({ seed: opts.seed, shards: opts.shards! });
+
+    const seq = new Sequencer(authority, opts);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        seq.http.once('error', reject);
+        seq.http.listen(opts.port ?? 0, '127.0.0.1', () => resolve());
+      });
+    } catch (err) {
+      await authority.terminate?.();
+      throw err;
+    }
     seq._port = (seq.http.address() as AddressInfo).port;
     if (opts.autoTick !== false) {
       const tickMs = Math.max(1, opts.tickMs ?? 100);
       seq.timer = setInterval(() => {
-        try {
-          seq.step();
-        } catch (err) {
+        if (seq.pendingTasks > 0) return; // 上一 tick 还在算（分布式后端是异步的）→ 跳过本次
+        void seq.step().catch((err) => {
           seq._lastError = err instanceof Error ? err : new Error(String(err));
-        }
+        });
       }, tickMs);
     }
     return seq;
@@ -117,12 +162,12 @@ export class Sequencer {
   }
 
   /** 权威集群（测试可直接断言；线上应只经网络观测） */
-  get authoritative(): Cluster {
-    return this.cluster;
+  get authoritative(): SequencerAuthority {
+    return this.authority;
   }
 
   get tick(): number {
-    return this.cluster.currentTick;
+    return this.authority.currentTick;
   }
 
   /** 自动循环里的最近一次异常（不抛给进程） */
@@ -130,26 +175,41 @@ export class Sequencer {
     return this._lastError;
   }
 
-  /** 应用一个 tick 并广播帧（autoTick=false 的测试 / 外部调度器用） */
-  step(): SequencerFrame {
-    const tick = this.cluster.currentTick;
-    const before = this.cluster.appliedCommands().length;
-    this.cluster.tick(this.dt);
-    const commands = clone(this.cluster.appliedCommands().slice(before)) as TickCommand[];
-    const frame: SequencerFrame = {
-      tick,
-      dt: this.dt,
-      commands,
-      hashes: this.cluster.hashes(),
-      hash: this.cluster.stateHash(),
-    };
-    this.lastFrame.current = frame;
-    const msg: ServerMsg = { t: 'frame', ...frame };
-    const raw = JSON.stringify(msg);
-    for (const ws of this.clients) {
-      if (ws.readyState === WebSocket.OPEN) ws.send(raw);
-    }
-    return frame;
+  /** 串行执行：tick 与 snapshot 互斥（保证快照永远是两个 tick 之间的完整状态） */
+  private enqueue<T>(task: () => Promise<T> | T): Promise<T> {
+    this.pendingTasks++;
+    const run = this.taskQueue.then(task, task);
+    this.taskQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run.finally(() => {
+      this.pendingTasks--;
+    });
+  }
+
+  /** 应用一个 tick 并广播帧（autoTick=false 的测试 / 外部调度器用；分布式后端异步，需 await） */
+  step(): Promise<SequencerFrame> {
+    return this.enqueue(async () => {
+      const tick = this.authority.currentTick;
+      const before = this.authority.appliedCommands().length;
+      await this.authority.tick(this.dt);
+      const commands = clone(this.authority.appliedCommands().slice(before)) as TickCommand[];
+      const frame: SequencerFrame = {
+        tick,
+        dt: this.dt,
+        commands,
+        hashes: this.authority.hashes(),
+        hash: this.authority.stateHash(),
+      };
+      this.lastFrame.current = frame;
+      const msg: ServerMsg = { t: 'frame', ...frame };
+      const raw = JSON.stringify(msg);
+      for (const ws of this.clients) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(raw);
+      }
+      return frame;
+    });
   }
 
   async stop(): Promise<void> {
@@ -157,25 +217,38 @@ export class Sequencer {
     this.timer = null;
     for (const ws of this.clients) ws.terminate();
     this.clients.clear();
+    await this.taskQueue.catch(() => {}); // 等正在算的 tick / 快照收尾
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
     await new Promise<void>((resolve) => this.http.close(() => resolve()));
+    await this.authority.terminate?.();
   }
 
   // ================= 连接处理 =================
 
   private onConnection(ws: WebSocket): void {
     this.clients.add(ws);
-    // 新连接（含重连）：立刻发全量快照（含 pending 在途消息与 commandLog），之后按帧追平
-    const snap: ServerMsg = {
-      t: 'snapshot',
-      dt: this.dt,
-      snapshot: this.cluster.snapshot(),
-      hashes: this.cluster.hashes(),
-    };
-    ws.send(JSON.stringify(snap));
     ws.on('close', () => this.clients.delete(ws));
     ws.on('error', () => this.clients.delete(ws));
     ws.on('message', (data) => this.onClientMessage(ws, data.toString()));
+    // 新连接（含重连）：立刻与 tick 互斥地取全量快照发送（含 pending 在途消息与 commandLog），之后按帧追平
+    void this.sendSnapshot(ws);
+  }
+
+  private async sendSnapshot(ws: WebSocket): Promise<void> {
+    try {
+      // 取快照 + 发送都在同一个串行任务里：保证快照永远先于其后任何一帧到达该连接，且取到的是完整状态
+      await this.enqueue(async () => {
+        const msg: ServerMsg = {
+          t: 'snapshot',
+          dt: this.dt,
+          snapshot: await this.authority.snapshot(),
+          hashes: this.authority.hashes(),
+        };
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+      });
+    } catch (err) {
+      this._lastError = err instanceof Error ? err : new Error(String(err));
+    }
   }
 
   private onClientMessage(ws: WebSocket, raw: string): void {
@@ -193,11 +266,11 @@ export class Sequencer {
       if (typeof msg.type !== 'string' || msg.type === '') throw new Error('命令 type 必须是非空字符串');
       if (this.allow && !this.allow.has(msg.type)) throw new Error(`命令不在白名单：${msg.type}`);
       const target = typeof msg.target === 'string' && msg.target !== '' ? msg.target : '*';
-      if (target !== '*') this.cluster.kernel(target); // 未知 target 立即报错
-      const tick = this.cluster.currentTick;
+      if (target !== '*' && !this.authority.hasShard(target)) throw new Error(`未知 shard：${target}`);
+      const tick = this.authority.currentTick;
       const seq = this.nextSeq++;
       const args = msg.args && typeof msg.args === 'object' ? msg.args : {};
-      this.cluster.submit({ tick, seq, target, type: msg.type, args });
+      this.authority.submit({ tick, seq, target, type: msg.type, args });
       reply({ t: 'ack', id: msg.id, ok: true, tick, seq });
     } catch (err) {
       reply({ t: 'ack', id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });

@@ -188,6 +188,11 @@ export class Cluster {
     return k;
   }
 
+  /** 有没有这个 shard（不抛错的探针；Sequencer 校验命令 target 用） */
+  hasShard(id: string): boolean {
+    return this.kernels.has(id);
+  }
+
   /** shard 当前状态世代（= kernel.state.epoch） */
   epochOf(id: string): number {
     return this.kernel(id).state.epoch;

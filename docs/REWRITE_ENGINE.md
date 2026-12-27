@@ -232,6 +232,7 @@ c.tick(0.1); // 全局 tick +1
 | 3 | worker_threads 真多核 shard runner | `src/server/shard-worker.ts`（一个 worker 长驻一个 shard 的 Kernel）、`src/server/cluster-worker.ts` 的 `WorkerCluster`（管线与进程内 `Cluster` 同构，`Promise.all` barrier） | `engine-worker.test.ts`：与 `Cluster` 逐 tick `compareHashes` 全等 + 终态 `snapshot()` 全等 |
 | 4 | shard 内按实体并行 | `Kernel.parallelForEach(kind, taskId, params?, opts?)`（async）、`SystemDef.parallel` / `SystemDef.access`、`Kernel.tickAsync(dt)`、`GameplayModule.parallelTasks`；`src/server/parallel-node.ts` 的 `NodeParallelExecutor`（worker 线程池） | `engine-parallel.test.ts` 7 用例：内联 ≡ worker 池逐位一致 |
 | 5 | 网络 Sequencer 原型 | `src/server/sequencer.ts`：`Sequencer`（WebSocket 权威，`(tick,seq)` 定序，帧广播）+ `SequencerClient`（本地 `Cluster.fromSnapshot` 副本，每帧 `compareHashes` 对账；掉线重连先收全量 snapshot 再追帧） | `engine-sequencer.test.ts` 2 用例 |
+| 6 | **分布式演算服务器（独立进程 shard）** | `src/server/shard-core.ts`（传输无关内核代理）+ `shard-server.ts`（独立 OS 进程 + TCP）+ `remote-cluster.ts` 的 `RemoteCluster` + `shard-cluster.ts`（WorkerCluster/RemoteCluster 共用管线）+ `shard-process.ts`（起进程/连进程）；`Sequencer` 三后端 `shards` / `workerShards` / `remoteShards` 三选一（§6.11） | `engine-distributed-server.test.ts` 3 用例：PID 互异 + 逐 tick/快照/handoff 全等 + 分布式权威下 WS 客户端逐帧一致 |
 
 ### 6.4 对账：stateHash / hashes / compareHashes
 
@@ -325,10 +326,10 @@ const seq = await Sequencer.start({
   allowCommands: ['spawn', 'pulse'],     // 白名单；不给 = 允许一切已注册命令
 });
 seq.url;        // ws://127.0.0.1:<port>
-seq.step();     // 同步推进一个 tick，返回 SequencerFrame{tick, dt, commands, hashes, hash} 并广播
-seq.tick;       // = cluster.currentTick（下一次 step 的 tick 编号）
-seq.authoritative; // 权威 Cluster（appliedCommands() / hashes() / stateHash() / kernel(id)）
-await seq.stop();
+await seq.step(); // 推进一个 tick（统一返回 Promise；分布式后端异步），返回 SequencerFrame{tick, dt, commands, hashes, hash} 并广播
+seq.tick;       // = 权威后端 currentTick（下一次 step 的 tick 编号）
+seq.authoritative; // 权威后端（Cluster | WorkerCluster | RemoteCluster，见 §6.11）：appliedCommands() / hashes() / stateHash()
+await seq.stop();  // 停监听 + terminate 自己起的后端（WorkerCluster / RemoteCluster 连接）
 ```
 
 协议（JSON）：
@@ -350,18 +351,51 @@ c.replica.stateHash(); c.lastServerFrame; c.close();
 
 - **逐帧对账**：收到 `frame` 且 `frame.tick === replica.currentTick` → `replica.submit(...frame.commands)` → `replica.tick(frame.dt)` → `compareHashes(replica.hashes(), frame.hashes)` 入 `checks`。`frame.tick` 比本地副本大 → 记一条 `ok:false` 的帧缺口（理论上不出现）；小 → 旧帧忽略（重连前遗留）。
 - **掉线重连（snapshot + 追帧）**：客户端重连（新 `SequencerClient.connect`）→ 先收全量 `ClusterSnapshot`（含 `pending` 在途消息与 `commandLog`）→ `Cluster.fromSnapshot` 直接与权威同 hash → 之后继续按帧追。**离线重放**：`Cluster.create({seed, shards})` 上把 `seq.authoritative.appliedCommands()` 按 tick 重放（每 tick 先 submit 该 tick 命令再 `tick(dt)`）→ 与权威 `compareHashes` 全等（`engine-sequencer.test.ts` 钉住）。
-- 注意：Sequencer 目前把权威跑在进程内 `Cluster` 上（定序、step、广播、重连都在），没有接 `WorkerCluster`（要接只需把 `step()` 里的 `this.cluster.tick(dt)` 换成 `await this.wc.tickAsync(dt)` 并把 snapshot/hashes/commands 接口对齐；列入后续）。
+- **权威后端三选一（§6.11）**：`shards`（进程内 Cluster）/ `workerShards`（每 shard 一个 worker 线程）/ `remoteShards`（每 shard 一个独立进程，TCP）。`step()` 是异步的（`await seq.step()`）；tick 与 snapshot 走同一条串行队列（快照永远取在两个 tick 之间，且先于其后任何一帧发给该连接）。未知 shard 校验用后端的 `hasShard(id)`。
 
 ### 6.9 踩坑与测试事实
 
-- `npx tsc --noEmit` → 0 错；`npx vitest run` → **74 files / 710 passed**（2026-12-27 做完整后全量重跑；其中引擎相关 7 个文件 54 用例）。
+- `npx tsc --noEmit` → 0 错；`npx vitest run` → **75 files / 713 passed**（2026-12-27 加完分布式进程 shard 后全量重跑；其中引擎相关 8 个文件 57 用例）。
 - worker_threads 里跑 TypeScript 入口：`new Worker(new URL('./xxx.ts', import.meta.url), { execArgv: ['--import', 'tsx'] })` 在 Node 22.23 + tsx 4.x 下可用，vitest 2.x 里同样生效（worker 自己走 tsx loader，不走 vitest 转换）。
 - 一个真 bug（被 `engine-worker.test.ts` 抓出来）：最初 shard 各自 `nextId` 从 1 起 → A、B 各 spawn 一只鼠都是 id 1，handoff A→B 撞号 `adopt 实体 id 冲突：1`。修法 = §6.5 的 shard id 段（`idBase = 1 + rank × ID_STRIDE`；`Cluster` 与 `WorkerCluster`/`shard-worker` 同规则传 `nextIdBase`）。
 - Sequencer 语义：`Cluster.handoff` 最初走 `src.send` 进 outbox 会延迟到「handoff 后第 2 个 tick」才收编；改为直接推进目标 `pending`（`fromEpoch/toEpoch` 盖当前世代、`seq = 源 outSeq++`），下一个 tick 开头收编（与 `send` 的 T+1 语义一致）。
 
 ### 6.10 遗留 / 下一步
 
-1. `WorkerCluster` 补 `resetShard` / epoch（目前 epoch 恒 0；`shard-worker.ts` 已有 `loadState`，`WorkerCluster` 暴露出来 + 传 epoch 递增即可）。
-2. Sequencer 接 `WorkerCluster` + 多机版 Sequencer 的持久化 commandLog / 鉴权 / 心跳。
+1. `WorkerCluster` 补 `resetShard` / epoch（目前 epoch 恒 0；`shard-worker.ts` 已有 `loadState`，`WorkerCluster` 暴露出来 + 传 epoch 递增即可）。`RemoteCluster` 同理（协议已有 `loadState`）。
+2. ~~Sequencer 接 `WorkerCluster`~~ ✅ 已做（§6.11：`workerShards` 线程后端 + `remoteShards` 独立进程后端）。剩：多机版 Sequencer 的持久化 commandLog / 鉴权 / 心跳；shard-server 的 TLS 与重连。
 3. 旧 `src/sim` 玩法逐模块迁到 `GameplayModule`（`pawn` → `needs` → `gathering` → `building` → …）；`needs` 适合当第一个 `parallelForEach` 真实用户。
 4. 行为验收：旧 `golden.test.ts` / `survival-loop.test.ts` 黑盒基线在新引擎等价 transcript 后换血；最后删旧 `src/sim` / `src/mods`。
+
+### 6.11 分布式演算服务器：独立进程 shard（TCP）+ Sequencer 三后端（2026-12-27 追加）
+
+**目标**：服务器不是单线程里跑一个 `Cluster`——每个分区（shard）跑在**自己的独立操作系统进程**里（不同 PID、不共享内存、独立事件循环），进程之间只传消息（TCP）；主进程只负责定序 / 路由 / 广播 / 对账，算力落在各分区进程里并行跑。`RemoteCluster` 与进程内 `Cluster` 走同一套 5 步管线、逐位一致。
+
+| 文件 | 职责 |
+|---|---|
+| `src/server/shard-core.ts` | **传输无关**的 shard 内核代理 `createShardCore({ shardId, seed, nextIdBase?, modulesEntry, modulesConfig?, state?, extraInfo? })`：`info / step / snapshot / exportEntity / loadState` 五个 op（与原来 shard-worker 协议相同；`info` 顺带回 `pid` 与 `extraInfo`）。线程宿主与进程宿主共用这一份 |
+| `src/server/shard-worker.ts` | worker_threads 宿主（`parentPort` 收发，`extraInfo` 带 `threadId`）→ `WorkerCluster` 用 |
+| `src/server/shard-server.ts` | **独立进程宿主**：`node --import tsx src/server/shard-server.ts '<JSON 配置>'`，TCP 监听（换行分隔 JSON，同一套 `{rid, op}` 协议）；ready 后 stdout 打一行 `{"ready":true, "shardId","host","port","pid"}`。把 `host` 换成别的机器的地址即可跨机部署 |
+| `src/server/shard-cluster.ts` | `ShardedCluster` 抽象基类：5 步 tick 管线（pending→inbox / 命令定序 / `Promise.all` 各 shard step / outbox 路由 / barrier）、`submit / tick / handoff / hashes / stateHash / snapshot / appliedCommands / hasShard / terminate`。子类只实现「怎么调到一个 shard」（`ShardCaller.call(op, payload)`） |
+| `src/server/cluster-worker.ts` | `WorkerCluster extends ShardedCluster`（每 shard 一个 worker 线程；`WorkerShardSpec` 不变） |
+| `src/server/remote-cluster.ts` | `RemoteCluster extends ShardedCluster` + `RpcShardClient`（`node:net` TCP 连接 `host:port`，`rid` 配对）。`RemoteCluster.create({ seed, shards: [{ id, host?, port }] })` |
+| `src/server/shard-process.ts` | 本机起进程的小工具：`spawnShardProcess({ shardId, seed, nextIdBase?, modulesEntry, modulesConfig?, host? })` → `{ id, host, port, pid, stop() }`；`spawnShardProcesses({ seed, shards: [{ id, modulesEntry, modulesConfig? }] })` → `{ cluster, handles, stop() }`（id 段规则与 Cluster/WorkerCluster 相同） |
+| `src/server/sequencer.ts` | `SequencerOptions` 新增 `workerShards?`（线程后端）与 `remoteShards?`（独立进程后端）；与原来的 `shards`（进程内）**三选一**。`step()` 改为 `Promise<SequencerFrame>`（分布式后端异步，测试要 `await seq.step()`）；tick 与 snapshot 进同一条串行队列（快照永远取在两个 tick 之间、且先于其后任何一帧发给该连接）；`autoTick` 上一 tick 没算完就跳过本次；`stop()` 会 `terminate()` 自己起的后端。`Cluster` 新增 `hasShard(id)` 供 target 校验 |
+
+**三种权威后端（协议 / 帧 / 客户端完全不变）**：
+
+```ts
+// ① 进程内（单线程，最轻；测试 / 小规模）
+Sequencer.start({ seed, shards: specs, … })
+// ② 线程分片（本机多核：每个 shard 一个 worker_threads 线程）
+Sequencer.start({ seed, workerShards: [{ id: 'A', modulesEntry, modulesConfig }, …], … })
+// ③ 独立进程 / 跨机（分布式演算：每个 shard 一个 OS 进程，TCP）
+const dist = await spawnShardProcesses({ seed, shards: [{ id: 'A', modulesEntry, modulesConfig }, …] });
+Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h.host, port: h.port })), … })
+```
+
+**实测（`npx tsx scripts/demo-distributed-server.ts`，2026-12-27 本机）**：3 个 shard 进程 PID 70254 / 70261 / 70272（主进程 70231，互不相同）→ Sequencer 只定序路由广播 → 2 个 WebSocket 客户端各发命令 → 4 个 tick 每帧两边副本比对全 ✓ → 掉线 2 tick 后重连拿快照 tick=6 校验码一致 → 从命令日志单进程重放 7 个 tick 与 3 进程分布式实跑**逐位一致**（`c117b057bd…`）。
+
+**测试（`engine-distributed-server.test.ts` 3 例钉住）**：① 两个 shard 的 PID 互不相同且 ≠ 测试主进程；`RemoteCluster` 与进程内 `Cluster` 逐 tick `compareHashes` 全等、终态 `snapshot()` 全等、`appliedCommands()` 全等、handoff 一致；② `Sequencer` 用 `remoteShards`：WebSocket 定序 / 广播帧 / 副本逐帧比对一致 / 未知 shard 拒绝 / 掉线重连快照追平；③ `Sequencer` 用 `workerShards` + `autoTick`：客户端自动追帧每帧一致。
+
+**踩坑**：vitest 的 SSR 转换里 `import.meta.resolve` 不存在（`__vite_ssr_import_meta__.resolve is not a function`）→ `shard-process.ts` 改用 `createRequire(import.meta.url).resolve('tsx/package.json')` 推出 `node_modules/tsx/dist/loader.mjs` 的 file URL 传给子进程 `--import`（解析不到才回退裸包名 `tsx`）。
