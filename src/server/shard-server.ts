@@ -46,12 +46,19 @@ export function writeReply(socket: Socket, msg: unknown, maxWriteBytes = DEFAULT
   }
 }
 
+/** 已判定拒绝/待关闭的连接：同一 chunk 里后续行不再分发（避免拒后还继续跑 auth 等行） */
+const rejectedSockets = new WeakSet<Socket>();
+/** 未鉴权空闲定时器：鉴权成功或连接关闭时清理，避免短连接高频探测堆积定时器 */
+const authTimers = new WeakMap<Socket, ReturnType<typeof setTimeout>>();
+
 function rejectAndClose(
   socket: Socket,
   reply: { rid?: number; error: string },
   maxWriteBytes: number,
 ): void {
+  rejectedSockets.add(socket);
   writeReply(socket, { rid: reply.rid, ok: false, error: reply.error }, maxWriteBytes);
+  if (socket.destroyed) return;
   // 鉴权失败/未鉴权：回错误后主动断开，不让匿名连接继续占着连接试探
   try {
     socket.end();
@@ -64,6 +71,7 @@ function rejectAndClose(
     if (!socket.destroyed) socket.destroy();
   }, REJECT_FORCE_CLOSE_MS);
   timer.unref?.();
+  socket.once('close', () => clearTimeout(timer));
 }
 
 async function handleLine(
@@ -74,14 +82,21 @@ async function handleLine(
   maxWriteBytes: number,
   authed: WeakSet<Socket>,
 ): Promise<void> {
-  let msg: { rid?: number; op: string; token?: unknown; [k: string]: unknown };
+  let parsed: unknown;
   try {
-    msg = JSON.parse(line) as { rid?: number; op: string; token?: unknown; [k: string]: unknown };
+    parsed = JSON.parse(line);
   } catch {
     // 未鉴权时非法 JSON 不能静默放过（否则匿名连接可以一直发垃圾行占着不走）
     if (authToken && !authed.has(socket)) rejectAndClose(socket, { error: '非法请求' }, maxWriteBytes);
     return;
   }
+  // JSON 合法但非对象（null / 数组 / 字符串 / 数字）：不能当请求对象去读 msg.op，否则会二次抛错打崩 shard 进程
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (authToken && !authed.has(socket)) rejectAndClose(socket, { error: '非法请求' }, maxWriteBytes);
+    else writeReply(socket, { ok: false, error: '非法请求' }, maxWriteBytes);
+    return;
+  }
+  const msg = parsed as { rid?: number; op: string; token?: unknown; [k: string]: unknown };
   try {
     if (authToken) {
       if (msg.op === 'auth') {
@@ -91,6 +106,11 @@ async function handleLine(
           return;
         }
         authed.add(socket);
+        const timer = authTimers.get(socket);
+        if (timer) {
+          clearTimeout(timer);
+          authTimers.delete(socket);
+        }
         writeReply(socket, { rid: msg.rid, ok: true, result: { ok: true } }, maxWriteBytes);
         return;
       }
@@ -116,9 +136,13 @@ async function main(): Promise<void> {
     throw new Error(`拒绝在非回环地址 ${host} 无 Token 明文监听（请设 SHARD_AUTH_TOKEN，或显式 allowInsecureRemote）`);
   }
   const maxWriteBytes =
-    cfg.maxWriteBytes !== undefined && cfg.maxWriteBytes > 0 ? cfg.maxWriteBytes : DEFAULT_MAX_WRITE_BYTES;
+    cfg.maxWriteBytes !== undefined && Number.isFinite(cfg.maxWriteBytes) && cfg.maxWriteBytes > 0
+      ? cfg.maxWriteBytes
+      : DEFAULT_MAX_WRITE_BYTES;
   const authTimeoutMs =
-    cfg.authTimeoutMs !== undefined && cfg.authTimeoutMs > 0 ? cfg.authTimeoutMs : DEFAULT_AUTH_TIMEOUT_MS;
+    cfg.authTimeoutMs !== undefined && Number.isFinite(cfg.authTimeoutMs) && cfg.authTimeoutMs > 0
+      ? cfg.authTimeoutMs
+      : DEFAULT_AUTH_TIMEOUT_MS;
   const core = await createShardCore({ ...cfg, extraInfo: () => ({ pid: process.pid }) });
   const authed = new WeakSet<Socket>();
 
@@ -130,9 +154,19 @@ async function main(): Promise<void> {
         if (!authed.has(socket)) socket.destroy();
       }, authTimeoutMs);
       authTimer.unref?.();
+      authTimers.set(socket, authTimer);
+      socket.once('close', () => {
+        const t = authTimers.get(socket);
+        if (t) clearTimeout(t);
+        authTimers.delete(socket);
+      });
     }
     let buf = '';
     socket.on('data', (chunk: string) => {
+      if (rejectedSockets.has(socket)) {
+        buf = '';
+        return;
+      }
       buf += chunk;
       // 鉴权完成前用更小的缓冲上限（默认 64KiB）：匿名连接不能靠无换行大包先把 64MB 内存占住
       const inputLimit = authToken && !authed.has(socket) ? MAX_UNAUTH_INPUT_CHARS : MAX_INPUT_CHARS;
@@ -142,11 +176,12 @@ async function main(): Promise<void> {
         return;
       }
       let nl: number;
-      while ((nl = buf.indexOf('\n')) >= 0) {
+      while (!rejectedSockets.has(socket) && (nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (line) void handleLine(socket, core, line, authToken, maxWriteBytes, authed);
       }
+      if (rejectedSockets.has(socket)) buf = '';
     });
     socket.on('error', () => {});
   });

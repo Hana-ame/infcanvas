@@ -96,7 +96,9 @@ export async function spawnShardProcess(opts: SpawnShardProcessOptions): Promise
   const ready = await new Promise<{ port: number; pid: number }>((resolve, reject) => {
     let out = '';
     let settled = false;
-    const readyTimeoutMs = opts.readyTimeoutMs ?? opts.timeoutMs ?? 10000;
+    const rawReadyTimeout = opts.readyTimeoutMs ?? opts.timeoutMs;
+    const readyTimeoutMs =
+      rawReadyTimeout !== undefined && Number.isFinite(rawReadyTimeout) && rawReadyTimeout > 0 ? rawReadyTimeout : 10000;
     let readyTimer: ReturnType<typeof setTimeout> | null = null;
     const fail = (e: Error): void => {
       if (settled) return;

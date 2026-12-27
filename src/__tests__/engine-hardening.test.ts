@@ -895,6 +895,30 @@ describe('P2 第二梯队收口：启动 ready 超时 / 鉴权后断开与未鉴
       const garbage = await rawTcpExchange(port, 'not-json\n');
       expect(garbage.closed).toBe(true);
       expect(garbage.data).toMatch(/非法请求/);
+
+      // 合法 JSON 但非对象（null）：不能二次抛错打崩 shard 进程；回非法请求并断开
+      const nullJson = await rawTcpExchange(port, 'null\n');
+      expect(nullJson.closed).toBe(true);
+      expect(nullJson.data).toMatch(/非法请求/);
+
+      // 同一包多行：首行非法被拒后，后续 auth 行不得再被处理
+      const multiLine = await rawTcpExchange(
+        port,
+        'not-json\n' + JSON.stringify({ rid: 9, op: 'auth', token: 'secret-320' }) + '\n',
+      );
+      expect(multiLine.closed).toBe(true);
+      expect(multiLine.data).toMatch(/非法请求/);
+      expect(multiLine.data).not.toContain('"ok":true');
+
+      // 进程还活着：正常 Token 客户端仍可连上并调用 info
+      const alive = await RpcShardClient.connect('127.0.0.1', port, 2000, 'secret-320');
+      try {
+        const info = (await alive.call('info')) as { hash?: string; tick?: number };
+        expect(typeof info.hash).toBe('string');
+        expect(info.tick).toBe(0);
+      } finally {
+        await alive.close();
+      }
     } finally {
       await dist.stop();
     }

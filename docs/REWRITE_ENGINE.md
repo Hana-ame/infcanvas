@@ -614,3 +614,20 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 **仍未处理（剩余项，按 Gemini 优先级）**：① `commandLog` 压缩 / 定期 checkpoint（长会话线性膨胀，P1 优先级）；② 可观测性 `stats()`（单 tick 耗时、各 shard RTT、droppedStaleCount、commandLog.length、在途 pending、慢客户端踢出计数、最近 fault/lastError）；③ TLS/mTLS（shard-server / remote-cluster 可选 `tls` 包装，WS 侧建议反向代理终结）。
 
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **83 files / 781 passed**（纯引擎分支）。
+
+### 6.22 Gemini 第八轮复验 + 修其抓出的 shard-server 非对象 JSON P1 与 3 个 P2（2026-12-27 追加）
+
+**第八轮结论**：Gemini 对 `4b2c995` 复核 5 项 P2 全部闭环，未新引入 P0/P1，确认 `4b2c995` 仍可作为独立旁路底座合入；但顺手抓出 1 个邻近存量 P1 与 3 个 P2，本轮全部收口：
+
+| 项 | 问题 | 修法 | 落点 |
+|---|---|---|---|
+| **P1** `handleLine` 对非对象 JSON 二次抛错 | 客户端发 `null\n`：`JSON.parse` 不抛错，随后 `msg.op` 抛 TypeError，进外层 catch 读 `msg.rid` 又抛 TypeError；调用方是 `void handleLine(...)` → unhandledRejection，Node 默认策略可打崩整个 shard 进程 | 解析后立刻校验 `!parsed \|\| typeof parsed !== 'object' \|\| Array.isArray(parsed)`：未鉴权走 `rejectAndClose`，已鉴权/无 Token 回 `{ok:false,error:'非法请求'}` 后返回；`msg` 收敛为已校验对象 | `src/server/shard-server.ts` |
+| P2 同一 TCP 包多行在拒绝后仍继续分发 | 首行非法触发 `socket.end()` 后 while 仍同步处理后面的行（可能继续执行 auth） | 新增 `rejectedSockets` WeakSet：`rejectAndClose` 同步标记；`data` 入口与 while 条件检查，拒绝后清空 buf 不再分发后续行 | `src/server/shard-server.ts` |
+| P2 定时器短连接高频探测堆积 | 未鉴权空闲定时器与拒绝后 1s 强关定时器只在触发后消失，连接提前关闭时未清理 | `authTimers` WeakMap：鉴权成功或 `close` 时 `clearTimeout`；`rejectAndClose` 的强关 timer 挂 `socket.once('close', clearTimeout)` | `src/server/shard-server.ts` |
+| P2 `readyTimeoutMs` 未校验正数 | 传 0 / 负数会立刻超时杀子进程（与 `authTimeoutMs` 归一化策略不一致）；`maxWriteBytes`/`authTimeoutMs` 也未防 `Infinity` | `spawnShardProcess` 用 `Number.isFinite(x) && x > 0 ? x : 10000`；shard-server 的 `maxWriteBytes`/`authTimeoutMs` 同样加 `Number.isFinite` 校验 | `src/server/shard-process.ts`、`shard-server.ts` |
+
+**新增补测**：`engine-hardening.test.ts` 25 例（原用例追加 `null` 非对象 JSON 断开、同包多行拒后不再处理 auth、拒绝后正常 Token 客户端仍能连上调 `info` 证明进程未被崩掉）。
+
+**仍未处理（剩余项）**：`commandLog` 压缩 / 定期 checkpoint；可观测性 `stats()`；TLS/mTLS。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **83 files / 781 passed**（纯引擎分支）。
