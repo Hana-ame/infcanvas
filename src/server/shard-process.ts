@@ -48,8 +48,12 @@ export interface SpawnShardProcessOptions {
   authToken?: string;
   /** 显式允许非回环无 Token 明文监听（测试/隔离内网） */
   allowInsecureRemote?: boolean;
-  /** 等子进程报 ready 的超时（毫秒，缺省 10000）；超时会杀掉子进程并报错 */
+  /** 等子进程报 ready 的超时（毫秒，缺省 10000）；与 RPC 超时分开 */
+  readyTimeoutMs?: number;
+  /** 兼容旧调用：未给 readyTimeoutMs 时作为启动 ready 超时 */
   timeoutMs?: number;
+  /** 未鉴权连接空闲超时（毫秒，透传给 shard-server；缺省 5000） */
+  authTimeoutMs?: number;
 }
 
 export interface ShardProcessHandle {
@@ -72,6 +76,7 @@ export async function spawnShardProcess(opts: SpawnShardProcessOptions): Promise
     host,
     port: opts.port ?? 0,
     ...(opts.allowInsecureRemote ? { allowInsecureRemote: true } : {}),
+    ...(opts.authTimeoutMs !== undefined ? { authTimeoutMs: opts.authTimeoutMs } : {}),
   };
   const entry = fileURLToPath(new URL('./shard-server.ts', import.meta.url));
   const env = { ...process.env };
@@ -91,7 +96,7 @@ export async function spawnShardProcess(opts: SpawnShardProcessOptions): Promise
   const ready = await new Promise<{ port: number; pid: number }>((resolve, reject) => {
     let out = '';
     let settled = false;
-    const readyTimeoutMs = opts.timeoutMs ?? 10000;
+    const readyTimeoutMs = opts.readyTimeoutMs ?? opts.timeoutMs ?? 10000;
     let readyTimer: ReturnType<typeof setTimeout> | null = null;
     const fail = (e: Error): void => {
       if (settled) return;
@@ -160,8 +165,12 @@ export interface SpawnShardProcessesOptions {
   /** 一路传到各 shard 子进程环境变量与 RemoteCluster 客户端（首条 auth 自动握手） */
   authToken?: string;
   allowInsecureRemote?: boolean;
-  /** 子进程启动 ready 超时与 RemoteCluster RPC 超时（毫秒，缺省 10000） */
+  /** 子进程启动 ready 超时（毫秒，缺省 10000）；与 RemoteCluster RPC 超时分开 */
+  readyTimeoutMs?: number;
+  /** RemoteCluster RPC 超时（毫秒，缺省 10000） */
   timeoutMs?: number;
+  /** 未鉴权连接空闲超时（毫秒，透传给各 shard-server；缺省 5000） */
+  authTimeoutMs?: number;
 }
 
 export interface SpawnedShardProcesses {
@@ -194,7 +203,8 @@ export async function spawnShardProcesses(opts: SpawnShardProcessesOptions): Pro
           host: opts.host,
           authToken: opts.authToken,
           allowInsecureRemote: opts.allowInsecureRemote,
-          timeoutMs: opts.timeoutMs,
+          readyTimeoutMs: opts.readyTimeoutMs ?? 10000,
+          authTimeoutMs: opts.authTimeoutMs,
         }),
       );
     }

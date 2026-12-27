@@ -20,12 +20,17 @@ export interface ShardServerConfig extends Omit<ShardInit, 'state' | 'extraInfo'
   allowInsecureRemote?: boolean;
   /** 单连接写缓冲上限（字节，缺省 64MB；超限直接断开慢连接） */
   maxWriteBytes?: number;
+  /** 未鉴权连接空闲超时（毫秒，缺省 5000；超时未发有效 auth 直接断开） */
+  authTimeoutMs?: number;
 }
 
 const MAX_INPUT_CHARS = 64 * 1024 * 1024;
 /** 未完成鉴权前允许缓存的最大输入字符数（防止匿名连接用无换行大包占满 64MB 内存） */
 export const MAX_UNAUTH_INPUT_CHARS = 64 * 1024;
 export const DEFAULT_MAX_WRITE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_AUTH_TIMEOUT_MS = 5000;
+/** 鉴权失败/未鉴权回错并 end() 后，若对端故意不回 FIN，最多再等这么久就强制 destroy */
+const REJECT_FORCE_CLOSE_MS = 1000;
 
 export function writeReply(socket: Socket, msg: unknown, maxWriteBytes = DEFAULT_MAX_WRITE_BYTES): void {
   if (socket.destroyed || !socket.writable) return;
@@ -41,6 +46,26 @@ export function writeReply(socket: Socket, msg: unknown, maxWriteBytes = DEFAULT
   }
 }
 
+function rejectAndClose(
+  socket: Socket,
+  reply: { rid?: number; error: string },
+  maxWriteBytes: number,
+): void {
+  writeReply(socket, { rid: reply.rid, ok: false, error: reply.error }, maxWriteBytes);
+  // 鉴权失败/未鉴权：回错误后主动断开，不让匿名连接继续占着连接试探
+  try {
+    socket.end();
+  } catch {
+    socket.destroy();
+    return;
+  }
+  // 对端收到 FIN 后故意不回 FIN 的兜底：短延时后强制销毁
+  const timer = setTimeout(() => {
+    if (!socket.destroyed) socket.destroy();
+  }, REJECT_FORCE_CLOSE_MS);
+  timer.unref?.();
+}
+
 async function handleLine(
   socket: Socket,
   core: ShardCore,
@@ -53,19 +78,16 @@ async function handleLine(
   try {
     msg = JSON.parse(line) as { rid?: number; op: string; token?: unknown; [k: string]: unknown };
   } catch {
+    // 未鉴权时非法 JSON 不能静默放过（否则匿名连接可以一直发垃圾行占着不走）
+    if (authToken && !authed.has(socket)) rejectAndClose(socket, { error: '非法请求' }, maxWriteBytes);
     return;
   }
   try {
     if (authToken) {
-      const rejectAndClose = (text: string): void => {
-        writeReply(socket, { rid: msg.rid, ok: false, error: text }, maxWriteBytes);
-        // 鉴权失败/未鉴权：回错误后主动断开，不让匿名连接继续占着连接试探
-        socket.end();
-      };
       if (msg.op === 'auth') {
         const provided = typeof msg.token === 'string' ? msg.token : '';
         if (!timingSafeEqualStr(authToken, provided)) {
-          rejectAndClose('shard 鉴权失败');
+          rejectAndClose(socket, { rid: msg.rid, error: 'shard 鉴权失败' }, maxWriteBytes);
           return;
         }
         authed.add(socket);
@@ -73,7 +95,7 @@ async function handleLine(
         return;
       }
       if (!authed.has(socket)) {
-        rejectAndClose('未鉴权：需先发送 auth');
+        rejectAndClose(socket, { rid: msg.rid, error: '未鉴权：需先发送 auth' }, maxWriteBytes);
         return;
       }
     }
@@ -95,11 +117,20 @@ async function main(): Promise<void> {
   }
   const maxWriteBytes =
     cfg.maxWriteBytes !== undefined && cfg.maxWriteBytes > 0 ? cfg.maxWriteBytes : DEFAULT_MAX_WRITE_BYTES;
+  const authTimeoutMs =
+    cfg.authTimeoutMs !== undefined && cfg.authTimeoutMs > 0 ? cfg.authTimeoutMs : DEFAULT_AUTH_TIMEOUT_MS;
   const core = await createShardCore({ ...cfg, extraInfo: () => ({ pid: process.pid }) });
   const authed = new WeakSet<Socket>();
 
   const server = createServer((socket: Socket) => {
     socket.setEncoding('utf8');
+    if (authToken) {
+      // 未鉴权连接空闲超时：连上不发字节 / 只发半截包，也不能永久占 FD
+      const authTimer = setTimeout(() => {
+        if (!authed.has(socket)) socket.destroy();
+      }, authTimeoutMs);
+      authTimer.unref?.();
+    }
     let buf = '';
     socket.on('data', (chunk: string) => {
       buf += chunk;

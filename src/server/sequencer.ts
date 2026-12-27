@@ -47,6 +47,7 @@ export interface SequencerAuthority {
   /** 可选：实体跨 shard 迁移（会记保留命令进 commandLog，随下一帧广播给副本） */
   handoff?(from: string, to: string, eid: number): void | Promise<void>;
   hashes(): ClusterHashes;
+  /** 必须等价于 hashValue(hashes())；Sequencer.step 会复用同一次 hashes() 结果算帧 hash，不再单独调用此方法 */
   stateHash(): string;
   snapshot(): ClusterSnapshot | Promise<ClusterSnapshot>;
   /** 可选：从快照原地恢复（Cluster / ShardedCluster 都提供）；Sequencer.restore 统一调用 */

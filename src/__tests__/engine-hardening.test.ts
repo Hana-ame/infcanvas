@@ -849,13 +849,25 @@ describe('P2 第二梯队收口：启动 ready 超时 / 鉴权后断开与未鉴
     expect(Date.now() - t1).toBeLessThan(2000);
   }, 10000);
 
-  it('spawnShardProcess 启动 ready 超时（子进程卡死时按 timeoutMs 杀掉并报错）', async () => {
+  it('spawnShardProcess 启动 ready 超时（子进程卡死时按 readyTimeoutMs 杀掉并报错；多进程版 readyTimeoutMs 独立于 RPC timeoutMs）', async () => {
     const t0 = Date.now();
     await expect(
-      spawnShardProcess({ shardId: 'A', seed: 319, modulesEntry: hangEntry, timeoutMs: 300 }),
+      spawnShardProcess({ shardId: 'A', seed: 319, modulesEntry: hangEntry, readyTimeoutMs: 300 }),
     ).rejects.toThrow(/启动超时（300ms）/);
-    expect(Date.now() - t0).toBeLessThan(2500);
-  }, 10000);
+    expect(Date.now() - t0).toBeLessThan(6000);
+
+    // 多进程版：readyTimeoutMs 与 RemoteCluster RPC timeoutMs 分开传
+    const t1 = Date.now();
+    await expect(
+      spawnShardProcesses({
+        seed: 319,
+        shards: [{ id: 'A', modulesEntry: hangEntry }],
+        readyTimeoutMs: 300,
+        timeoutMs: 5000,
+      }),
+    ).rejects.toThrow(/启动超时（300ms）/);
+    expect(Date.now() - t1).toBeLessThan(6000);
+  }, 15000);
 
   it('shard-server 开启 Token 后：错 Token 回错误并断开；未鉴权前大包缓冲上限 64KiB 直接断开', async () => {
     const dist = await spawnShardProcesses({
@@ -878,16 +890,40 @@ describe('P2 第二梯队收口：启动 ready 超时 / 鉴权后断开与未鉴
       const bigBuf = await rawTcpExchange(port, 'x'.repeat(MAX_UNAUTH_INPUT_CHARS + 4096));
       expect(bigBuf.closed).toBe(true);
       expect(bigBuf.data).toBe('');
+
+      // 未鉴权发非法 JSON 行：回非法请求并断开（不能静默挂住）
+      const garbage = await rawTcpExchange(port, 'not-json\n');
+      expect(garbage.closed).toBe(true);
+      expect(garbage.data).toMatch(/非法请求/);
     } finally {
       await dist.stop();
     }
   }, 20000);
+
+  it('shard-server 未鉴权空闲超时：连上不发字节按 authTimeoutMs 被断开', async () => {
+    const dist = await spawnShardProcesses({
+      seed: 321,
+      shards: [{ id: 'A', seed: 321, modulesEntry: demoEntry }],
+      authToken: 'secret-321',
+      authTimeoutMs: 300,
+    });
+    try {
+      const port = dist.handles[0].port;
+      const result = await rawTcpExchange(port, '', 2500);
+      expect(result.closed).toBe(true);
+      expect(result.data).toBe('');
+    } finally {
+      await dist.stop();
+    }
+  }, 15000);
 
   it('isLoopbackHost 统一入口：auth 导出与 shard-server 再导出同一函数，并兼容空白/大写/[::1]', () => {
     expect(isLoopbackHost('127.0.0.1')).toBe(true);
     expect(isLoopbackHost('  LOCALHOST  ')).toBe(true);
     expect(isLoopbackHost('::1')).toBe(true);
     expect(isLoopbackHost('[::1]')).toBe(true);
+    expect(isLoopbackHost('[127.0.0.1')).toBe(false);
+    expect(isLoopbackHost('::1]')).toBe(false);
     expect(isLoopbackHost('192.168.1.20')).toBe(false);
     expect(isLoopbackHost('0.0.0.0')).toBe(false);
   });

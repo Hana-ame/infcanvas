@@ -596,3 +596,21 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 **仍未处理（第二梯队剩余）**：`commandLog` 压缩/定期 checkpoint、TLS/mTLS（WS + Shard TCP，公网部署前必须）、可观测性收口（指标/日志）。
 
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **83 files / 780 passed**（纯引擎分支）。
+
+### 6.21 Gemini 第七轮复审 + 5 个 P2 收口（2026-12-27 追加）
+
+**第七轮结论**：Gemini 对 `18f928c` 逐项复核，7 项改动（ready 超时分离、子进程启动超时、shard-server 鉴权断开/64KiB 未鉴权缓冲、loopback 统一、流式哈希逐位等价、`Sequencer.step` 复用 hashes、保留 JSON 往返）全部实质闭环，并用独立 Node 脚本对 `CanonicalHasher` 26 组边界用例逐位对拍 26/26 一致；**P0 = 0、P1 = 0，18f928c 仍可作独立旁路底座合入**。新抓 5 个非阻断 P2，本轮顺手全部收口：
+
+| P2 | 修法 | 落点 |
+|---|---|---|
+| `spawnShardProcesses` 把同一个 `timeoutMs` 用于子进程启动与 RPC 超时 | `SpawnShardProcessesOptions` 新增 `readyTimeoutMs`（缺省 10000）专管子进程报 ready，`timeoutMs` 只给 `RemoteCluster` RPC；`SpawnShardProcessOptions` 新增 `readyTimeoutMs`（`timeoutMs` 保留为旧调用回退别名） | `src/server/shard-process.ts` |
+| `shard-server` 未鉴权时非法 JSON 静默忽略 | JSON 解析失败且 `authToken && !authed.has(socket)` → 回 `{ok:false,error:'非法请求'}` 并断开；已鉴权/无 Token 仍保持静默忽略 | `src/server/shard-server.ts` |
+| 未鉴权连接空闲超时 & 拒绝后强关兜底 | `ShardServerConfig.authTimeoutMs`（缺省 5000，可配、可经 `spawnShardProcess(es)` 透传）：连上未通过鉴权到点 `destroy()`；`rejectAndClose` 在 `socket.end()` 后挂 1s 兜底定时器强制销毁（定时器均 `unref`，不拖进程退出） | `src/server/shard-server.ts`、`shard-process.ts` |
+| `isLoopbackHost` 剥括号正则过宽（`[127.0.0.1` / `::1]` 也放行） | 改为仅当首尾成对 `[` `]` 时剥一次，单边括号按非回环处理 | `src/server/auth.ts` |
+| 自定义 `SequencerAuthority.stateHash()` 契约未写明 | 接口注释明确 `stateHash()` 必须等价于 `hashValue(hashes())`，`Sequencer.step` 复用 `hashes()` 不再单独调用 | `src/server/sequencer.ts` |
+
+**新增补测**：`engine-hardening.test.ts` 24 → 25 例（新增 `spawnShardProcesses` readyTimeoutMs 独立于 RPC timeoutMs 断言并入启动超时用例；shard-server 未鉴权非法 JSON 断开；未鉴权空闲 `authTimeoutMs` 断开；单边括号 loopback 判否）。
+
+**仍未处理（剩余项，按 Gemini 优先级）**：① `commandLog` 压缩 / 定期 checkpoint（长会话线性膨胀，P1 优先级）；② 可观测性 `stats()`（单 tick 耗时、各 shard RTT、droppedStaleCount、commandLog.length、在途 pending、慢客户端踢出计数、最近 fault/lastError）；③ TLS/mTLS（shard-server / remote-cluster 可选 `tls` 包装，WS 侧建议反向代理终结）。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **83 files / 781 passed**（纯引擎分支）。

@@ -45,7 +45,8 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
  * 其余地址一律按远端处理 → 无 Token 时 fail-closed。
  */
 export function isLoopbackHost(host: string): boolean {
-  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  let h = host.trim().toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
   return h === '127.0.0.1' || h === '::1' || h === 'localhost';
 }
 
