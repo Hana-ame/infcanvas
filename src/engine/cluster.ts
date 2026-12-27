@@ -44,6 +44,12 @@ export interface ClusterOptions {
   shards: readonly ShardSpec[];
 }
 
+/** 引擎保留命令：实体跨 shard 迁移（handoff）在 tick 管线 phase 0 确定性执行，会进 commandLog 并随 SequencerFrame 广播 */
+export const HANDOFF_COMMAND = '$handoff';
+
+/** 保留命令使用的内部 seq 起点（保证同 tick 内排在用户命令之前；按调用顺序递增） */
+const HANDOFF_SEQ_BASE = -1_000_000_000;
+
 /** 命令日志条目：tick 定序 + seq 全序 = 可重放 / 可联机广播 / 可审计的唯一输入 */
 export interface TickCommand {
   tick: number;
@@ -132,6 +138,7 @@ export class Cluster {
   private readonly commandLog: TickCommand[] = [];
   private _tick = 0;
   private _droppedStale = 0;
+  private nextHandoffSeq = HANDOFF_SEQ_BASE;
 
   private constructor(opts: ClusterOptions) {
     this.seed = opts.seed >>> 0;
@@ -164,6 +171,9 @@ export class Cluster {
     }
     c._tick = snap.tick;
     c.commandLog.push(...clone(snap.commandLog));
+    for (const cmd of c.commandLog) {
+      if (cmd.type === HANDOFF_COMMAND) c.nextHandoffSeq = Math.max(c.nextHandoffSeq, cmd.seq + 1);
+    }
     return c;
   }
 
@@ -214,6 +224,7 @@ export class Cluster {
   tick(dt: number): void {
     if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt 必须是正的有限数：${dt}`);
     const T = this._tick;
+    this.applyPendingHandoffs(T);
     this.deliverInbox();
     this.applyCommands(T);
     for (const id of this.shardIds) this.kernels.get(id)!.tick(dt);
@@ -225,6 +236,7 @@ export class Cluster {
   async tickAsync(dt: number): Promise<void> {
     if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt 必须是正的有限数：${dt}`);
     const T = this._tick;
+    this.applyPendingHandoffs(T);
     this.deliverInbox();
     this.applyCommands(T);
     for (const id of this.shardIds) await this.kernels.get(id)!.tickAsync(dt);
@@ -232,12 +244,21 @@ export class Cluster {
     this._tick = T + 1;
   }
 
-  /**
-   * 实体 handoff：把实体从 from shard 迁到 to shard（id 不变、模块状态随包）。
-   * 立刻生效于源 shard（摘除 + 逐模块 handoffOut 打包），消息直接路由进目标 pending（带源 shard 的 seq 序号），
-   * 目标 shard 在下一 tick 开头收编（HANDOFF_KIND → importEntity）。失败（没有实体 / 源=目标 / 未知目标）抛错且不动源状态。
-   */
-  handoff(from: string, to: string, eid: number): void {
+  /** phase 0：执行本 tick 到期的保留 handoff 命令（源 shard 摘除并打包 → 进目标 pending → 稍后 deliverInbox 同 tick 收编） */
+  private applyPendingHandoffs(T: number): void {
+    const due = this.queue.filter((c) => c.type === HANDOFF_COMMAND && c.tick <= T);
+    for (const cmd of due) {
+      if (cmd.tick < T) throw new Error(`命令 tick ${cmd.tick} 已过期（当前 ${T}）`);
+      const idx = this.queue.indexOf(cmd);
+      if (idx >= 0) this.queue.splice(idx, 1);
+      const args = cmd.args ?? {};
+      this.performHandoff(String(args.from), String(args.to), Number(args.eid));
+      this.commandLog.push(cmd);
+    }
+  }
+
+  /** 真正的 handoff 效果：源 shard 立刻摘除实体并打包，HANDOFF 消息进目标 pending（带源 shard 的 seq） */
+  private performHandoff(from: string, to: string, eid: number): void {
     const src = this.kernel(from);
     this.kernel(to); // 目标必须存在：响亮抛错
     if (from === to) throw new Error(`handoff 源与目标相同：${from}`);
@@ -247,6 +268,22 @@ export class Cluster {
     const toEpoch = this.epochOf(to);
     target.push({ from, fromEpoch: src.state.epoch, toEpoch, kind: HANDOFF_KIND, data: packet, seq: src.state.outSeq++ });
     if (target.length > 1) target.sort(compareInbox);
+  }
+
+  /**
+   * 实体 handoff：立刻在源 shard 生效（摘除 + 逐模块打包），并记一条保留 TickCommand（tick = 当前待跑 tick）
+   * 进 commandLog：副本按帧收到同一条命令后在 phase 0 重放，离线重放 commandLog 也能逐位复现。
+   * 目标 shard 在下一 tick 开头收编（HANDOFF_KIND → importEntity）。失败（没有实体 / 源=目标 / 未知目标）抛错且不动源状态。
+   */
+  handoff(from: string, to: string, eid: number): void {
+    this.performHandoff(from, to, eid);
+    this.commandLog.push({
+      tick: this._tick,
+      seq: this.nextHandoffSeq++,
+      target: from,
+      type: HANDOFF_COMMAND,
+      args: { from, to, eid },
+    });
   }
 
   /**
@@ -320,6 +357,9 @@ export class Cluster {
     while (this.queue.length > 0 && this.queue[0].tick <= T) {
       const cmd = this.queue.shift()!;
       if (cmd.tick < T) throw new Error(`命令 tick ${cmd.tick} 已过期（当前 ${T}）`);
+      if (cmd.type === HANDOFF_COMMAND) {
+        throw new Error(`保留命令 ${HANDOFF_COMMAND} 应由 phase 0 处理（tick=${T}）`);
+      }
       if (cmd.target === '*') {
         for (const id of this.shardIds) this.kernels.get(id)!.command(cmd.type, cmd.args ?? {});
       } else {

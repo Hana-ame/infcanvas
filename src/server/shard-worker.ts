@@ -1,7 +1,7 @@
 /**
  * server/shard-worker.ts —— WorkerCluster 的 shard worker：一个 worker 线程长驻一个 shard 的 Kernel。
  *
- * 请求处理逻辑统一在 shard-core.ts；这里只做 worker_threads 的 parentPort 收发。
+ * 请求处理逻辑统一在 shard-core.ts（含内部串行队列：连续 postMessage 不会并发重入 Kernel）；这里只做 worker_threads 的 parentPort 收发。
  * workerData: { shardId, seed, nextIdBase?, modulesEntry, modulesConfig?, state? }
  * 启动完成 post { ready:true } / { ready:false, error }。
  */

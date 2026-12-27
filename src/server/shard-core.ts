@@ -51,42 +51,59 @@ export async function createShardCore(init: ShardInit): Promise<ShardCore> {
 
   let kernel = build(init.state);
 
-  return {
-    async handle(msg) {
-      const k = kernel;
-      switch (msg.op) {
-        case 'info':
-          return {
-            hash: k.stateHash(),
-            tick: k.state.tick,
-            epoch: k.state.epoch,
-            pid: process.pid,
-            ...(init.extraInfo?.() ?? {}),
-          };
-        case 'step': {
-          k.state.inbox = (msg.inbox as InMessage[]) ?? [];
-          for (const c of (msg.commands as { type: string; args?: Record<string, unknown> }[]) ?? []) {
-            k.command(c.type, c.args ?? {});
-          }
-          await k.tickAsync(msg.dt as number);
-          const outbox = k.state.outbox;
-          k.state.outbox = [];
-          return { outbox, hash: k.stateHash(), tick: k.state.tick };
+  // 宿主侧请求串行化：TCP 多连接 / 同一连接连续来包 / worker 连续 postMessage 都一次只允许一个请求进 Kernel，
+  // 防止两个 await k.tickAsync() 并发重入踩坏 KernelState（线程 / 进程两个宿主共用这一份队列）。
+  let chain: Promise<unknown> = Promise.resolve();
+
+  const dispatch = async (msg: { op: string; [k: string]: unknown }): Promise<unknown> => {
+    const k = kernel;
+    switch (msg.op) {
+      case 'info':
+        return {
+          hash: k.stateHash(),
+          tick: k.state.tick,
+          epoch: k.state.epoch,
+          pid: process.pid,
+          ...(init.extraInfo?.() ?? {}),
+        };
+      case 'step': {
+        k.state.inbox = (msg.inbox as InMessage[]) ?? [];
+        for (const c of (msg.commands as { type: string; args?: Record<string, unknown> }[]) ?? []) {
+          k.command(c.type, c.args ?? {});
         }
-        case 'snapshot':
-          return k.snapshot();
-        case 'exportEntity': {
-          const packet = k.exportEntity(msg.eid as number);
-          if (!packet) throw new Error(`shard 没有实体 ${String(msg.eid)}`);
-          return { packet, seq: k.state.outSeq++ };
-        }
-        case 'loadState': {
-          kernel = build(msg.state as KernelState);
-          return { hash: kernel.stateHash() };
-        }
-        default:
-          throw new Error(`未知 op：${msg.op}`);
+        await k.tickAsync(msg.dt as number);
+        const outbox = k.state.outbox;
+        k.state.outbox = [];
+        return { outbox, hash: k.stateHash(), tick: k.state.tick };
       }
+      case 'snapshot':
+        return k.snapshot();
+      case 'exportEntity': {
+        const packet = k.exportEntity(msg.eid as number);
+        if (!packet) throw new Error(`shard 没有实体 ${String(msg.eid)}`);
+        const seq = k.state.outSeq++;
+        return { packet, seq, hash: k.stateHash() };
+      }
+      case 'loadState': {
+        kernel = build(msg.state as KernelState);
+        return { hash: kernel.stateHash() };
+      }
+      default:
+        throw new Error(`未知 op：${msg.op}`);
+    }
+  };
+
+  return {
+    handle(msg) {
+      const run = chain.then(
+        () => dispatch(msg),
+        () => dispatch(msg),
+      );
+      chain = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
     },
   };
 }

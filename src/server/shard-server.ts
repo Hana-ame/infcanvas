@@ -5,6 +5,7 @@
  *   配置 = { shardId, seed, nextIdBase?, modulesEntry, modulesConfig?, host?, port? }（port 缺省 0 = 系统分配空闲端口）
  * 启动成功向 stdout 打一行：{"ready":true,"shardId":"A","host":"127.0.0.1","port":12345,"pid":123}
  * 协议：与 shard-worker 同一套（换行分隔 JSON）：请求 { rid, op, ... } → 回复 { rid, ok:true, result } | { rid, ok:false, error }。
+ * 并发：同一 shard 的请求由 shard-core 内部串行队列逐个执行（多连接 / 连续来包也不会并发重入 Kernel）。
  * 部署到别的机器：把那台机器的 IP 作为 host 启动本进程，主进程（RemoteCluster）用 host:port 连过来即可。
  */
 import { createServer, type AddressInfo, type Socket } from 'node:net';

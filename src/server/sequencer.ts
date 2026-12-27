@@ -38,6 +38,10 @@ export interface SequencerAuthority {
   hasShard(id: string): boolean;
   submit(cmd: TickCommand): void;
   tick(dt: number): void | Promise<void>;
+  /** 可选：有异步系统的权威后端（进程内 Cluster）用异步 tick 驱动；没有则由 tick() 返回 Promise 承担 */
+  tickAsync?(dt: number): Promise<void>;
+  /** 可选：实体跨 shard 迁移（会记保留命令进 commandLog，随下一帧广播给副本） */
+  handoff?(from: string, to: string, eid: number): void | Promise<void>;
   hashes(): ClusterHashes;
   stateHash(): string;
   snapshot(): ClusterSnapshot | Promise<ClusterSnapshot>;
@@ -102,6 +106,8 @@ export class Sequencer {
   /** tick / snapshot 串行队列（分布式后端是异步的：必须互斥，快照不能取到半路状态） */
   private taskQueue: Promise<unknown> = Promise.resolve();
   private pendingTasks = 0;
+  /** 已随帧广播到的 commandLog 下标（handoff 会在 tick 之间立即记日志，下一帧也要带上它） */
+  private broadcastCursor = 0;
   readonly lastFrame: { current: SequencerFrame | null } = { current: null };
 
   private constructor(authority: SequencerAuthority, opts: SequencerOptions) {
@@ -192,9 +198,12 @@ export class Sequencer {
   step(): Promise<SequencerFrame> {
     return this.enqueue(async () => {
       const tick = this.authority.currentTick;
-      const before = this.authority.appliedCommands().length;
-      await this.authority.tick(this.dt);
-      const commands = clone(this.authority.appliedCommands().slice(before)) as TickCommand[];
+      // 进程内 Cluster 也有异步系统 / parallelForEach（如 needs）→ 优先走 tickAsync；分布式后端 tick 本身返回 Promise
+      if (this.authority.tickAsync) await this.authority.tickAsync(this.dt);
+      else await this.authority.tick(this.dt);
+      const all = this.authority.appliedCommands();
+      const commands = clone(all.slice(this.broadcastCursor)) as TickCommand[];
+      this.broadcastCursor = all.length;
       const frame: SequencerFrame = {
         tick,
         dt: this.dt,
@@ -212,6 +221,17 @@ export class Sequencer {
     });
   }
 
+  /**
+   * 实体跨 shard 迁移（与 tick / snapshot 串行，保证不会撞上正在计算的 tick）。
+   * 权威侧立刻生效并记一条保留 handoff 命令进 commandLog，下一次 step() 的帧会广播给所有副本。
+   */
+  handoff(from: string, to: string, eid: number): Promise<void> {
+    return this.enqueue(async () => {
+      if (!this.authority.handoff) throw new Error('当前权威后端不支持 handoff');
+      await this.authority.handoff(from, to, eid);
+    });
+  }
+
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
@@ -226,17 +246,17 @@ export class Sequencer {
   // ================= 连接处理 =================
 
   private onConnection(ws: WebSocket): void {
-    this.clients.add(ws);
     ws.on('close', () => this.clients.delete(ws));
     ws.on('error', () => this.clients.delete(ws));
     ws.on('message', (data) => this.onClientMessage(ws, data.toString()));
-    // 新连接（含重连）：立刻与 tick 互斥地取全量快照发送（含 pending 在途消息与 commandLog），之后按帧追平
+    // 新连接（含重连）：立刻与 tick 互斥地取全量快照发送（含 pending 在途消息与 commandLog），
+    // 发完快照后才加入广播集 —— 不会先收到半路帧、再收到后面的快照。
     void this.sendSnapshot(ws);
   }
 
   private async sendSnapshot(ws: WebSocket): Promise<void> {
     try {
-      // 取快照 + 发送都在同一个串行任务里：保证快照永远先于其后任何一帧到达该连接，且取到的是完整状态
+      // 取快照 + 发送 + 加入广播集都在同一个串行任务里：保证快照永远先于其后任何一帧到达该连接，且取到的是完整状态
       await this.enqueue(async () => {
         const msg: ServerMsg = {
           t: 'snapshot',
@@ -244,7 +264,10 @@ export class Sequencer {
           snapshot: await this.authority.snapshot(),
           hashes: this.authority.hashes(),
         };
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(msg));
+          this.clients.add(ws);
+        }
       });
     } catch (err) {
       this._lastError = err instanceof Error ? err : new Error(String(err));
@@ -262,19 +285,23 @@ export class Sequencer {
     const reply = (m: ServerMsg): void => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m));
     };
-    try {
-      if (typeof msg.type !== 'string' || msg.type === '') throw new Error('命令 type 必须是非空字符串');
-      if (this.allow && !this.allow.has(msg.type)) throw new Error(`命令不在白名单：${msg.type}`);
-      const target = typeof msg.target === 'string' && msg.target !== '' ? msg.target : '*';
-      if (target !== '*' && !this.authority.hasShard(target)) throw new Error(`未知 shard：${target}`);
-      const tick = this.authority.currentTick;
-      const seq = this.nextSeq++;
-      const args = msg.args && typeof msg.args === 'object' ? msg.args : {};
-      this.authority.submit({ tick, seq, target, type: msg.type, args });
-      reply({ t: 'ack', id: msg.id, ok: true, tick, seq });
-    } catch (err) {
-      reply({ t: 'ack', id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
+    // 命令接收也进串行队列：如果此刻 step() 正在 await 远端分片，就等这一帧跑完、_tick 前进后再分配 tick，
+    // 不会把命令贴到已经被抽空的旧 tick 上变成过期命令。
+    void this.enqueue(() => {
+      try {
+        if (typeof msg.type !== 'string' || msg.type === '') throw new Error('命令 type 必须是非空字符串');
+        if (this.allow && !this.allow.has(msg.type)) throw new Error(`命令不在白名单：${msg.type}`);
+        const target = typeof msg.target === 'string' && msg.target !== '' ? msg.target : '*';
+        if (target !== '*' && !this.authority.hasShard(target)) throw new Error(`未知 shard：${target}`);
+        const tick = this.authority.currentTick;
+        const seq = this.nextSeq++;
+        const args = msg.args && typeof msg.args === 'object' ? msg.args : {};
+        this.authority.submit({ tick, seq, target, type: msg.type, args });
+        reply({ t: 'ack', id: msg.id, ok: true, tick, seq });
+      } catch (err) {
+        reply({ t: 'ack', id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
   }
 }
 
@@ -314,6 +341,10 @@ export class SequencerClient {
   private nextId = 1;
   private tickWaiters: { tick: number; resolve: () => void }[] = [];
   private frameWaiters: ((frame: SequencerFrame) => void)[] = [];
+  /** 帧的本地副本推进是异步的（await tickAsync）：必须串行排队，保证逐帧按序应用 */
+  private frameChain: Promise<void> = Promise.resolve();
+  /** 最近一次帧应用异常（正常为 null） */
+  frameError: Error | null = null;
   /** 每帧对账结果（只保留一致的帧；不一致的进 checks） */
   readonly checks: ReplicaCheck[] = [];
   lastServerFrame: SequencerFrame | null = null;
@@ -378,6 +409,7 @@ export class SequencerClient {
       this._replica = Cluster.fromSnapshot(msg.snapshot, this.specs);
       this.lastServerFrame = null;
       this.checks.length = 0;
+      this.frameError = null;
       const w = this.snapshotWaiter;
       this.snapshotWaiter = null;
       if (w) w();
@@ -393,19 +425,46 @@ export class SequencerClient {
     }
     if (msg.t === 'frame') {
       const frame: SequencerFrame = { tick: msg.tick, dt: msg.dt, commands: msg.commands, hashes: msg.hashes, hash: msg.hash };
-      this.applyFrame(frame);
+      this.frameChain = this.frameChain
+        .then(() => this.applyFrame(frame))
+        .catch((err) => {
+          this.frameError = err instanceof Error ? err : new Error(String(err));
+        });
     }
   }
 
-  private applyFrame(frame: SequencerFrame): void {
+  private async applyFrame(frame: SequencerFrame): Promise<void> {
     const r = this._replica;
     if (r) {
       if (frame.tick === r.currentTick) {
-        for (const cmd of frame.commands) r.submit(cmd);
-        r.tick(frame.dt);
+        // 快照里已经带着“在 tick 之间立即生效的 handoff 命令”：这类命令已经在快照状态里生效过，不能再应用一次
+        const known = new Set(r.appliedCommands().map((c) => `${c.tick}:${c.seq}:${c.type}`));
+        let tickError: string | null = null;
+        try {
+          for (const cmd of frame.commands) {
+            const key = `${cmd.tick}:${cmd.seq}:${cmd.type}`;
+            if (known.has(key)) continue;
+            known.add(key);
+            r.submit(cmd);
+          }
+          // 真实玩法（needs 等）带异步 / parallel 系统：本地副本也必须 await tickAsync
+          await r.tickAsync(frame.dt);
+        } catch (err) {
+          tickError = err instanceof Error ? err.message : String(err);
+        }
         const local = r.hashes();
-        const recon = compareHashes(local, frame.hashes);
-        this.checks.push({ tick: frame.tick, ok: recon.ok, diffs: recon.diffs, local, remote: frame.hashes });
+        if (tickError !== null) {
+          this.checks.push({
+            tick: frame.tick,
+            ok: false,
+            diffs: [`本地副本推进失败：${tickError}`],
+            local,
+            remote: frame.hashes,
+          });
+        } else {
+          const recon = compareHashes(local, frame.hashes);
+          this.checks.push({ tick: frame.tick, ok: recon.ok, diffs: recon.diffs, local, remote: frame.hashes });
+        }
       } else if (frame.tick > r.currentTick) {
         // 缺口（理论上不该发生：连接即收快照，之后每 tick 一帧）→ 记账，inSync 变 false
         this.checks.push({

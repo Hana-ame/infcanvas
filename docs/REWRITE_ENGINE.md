@@ -433,4 +433,26 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 - Windows 宿主 → WSL：`http://localhost:18877/` 200（注入 `ws://localhost:18878`），.NET `ClientWebSocket` 连 `ws://localhost:18878` 收到 snapshot JSON（localhost 转发两端口都通）。
 - 未改 `src/server/**`、`src/engine/**`（另一 fork 的分布式服务器文件零改动）。
 
-**注意 / 已知限制**：进程内 `Cluster.tick()` 是同步的，装 needs（async parallel 系统）会抛「请用 tickAsync」→ 所以本地服务器用 `workerShards` 后端（`shard-core` 的 step 本来就是 `await k.tickAsync`）；纯单线程 `shards` 后端若要挂 needs，需让 Sequencer 的 authority tick 走 `Cluster.tickAsync`（留待合并）。页面刷新即重拿最新快照。
+**注意 / 已知限制**：进程内 `Cluster.tick()` 是同步的，装 needs（async parallel 系统）会抛「请用 tickAsync」→ 所以本地服务器用 `workerShards` 后端（`shard-core` 的 step 本来就是 `await k.tickAsync`）；纯单线程 `shards` 后端若要挂 needs，需让 Sequencer 的 authority tick 走 `Cluster.tickAsync`（✅ 已在 §6.14 修复：Sequencer 优先调用 `authority.tickAsync`，客户端副本 `await tickAsync`）。页面刷新即重拿最新快照。
+
+### 6.14 Gemini Neon 共同审阅 4 个 P0 修复（2026-12-27 追加）
+
+**背景**：通过本机 9413 CDP 打开 Gemini（Task 模式、Neon 模型），原生导入 GitHub 分支 URL `https://github.com/Hana-ame/infcanvas/tree/rewrite/v4-core` 审阅全量代码。Gemini 肯定架构方向，但指出 4 个 P0 级硬伤 + 若干 P1/P2（完整记录见知识库 `infcanvas-v4-gemini-review-2026-12-27.md`）。本轮只修 4 个 P0 并补回归，P1/P2 留待下一批。
+
+| 编号 | 问题 | 修法 | 落点 |
+|---|---|---|---|
+| P0-1 | Sequencer 异步 step() 飞行期间到达的命令会被贴到已抽空的旧 tick，下一帧抛「过期命令」并永久卡死权威循环 | 命令接收（onClientMessage）也进 `enqueue` 串行队列：等当前 tick 跑完、`currentTick` 前进后再分配 tick/seq 并回 ack；校验失败仍回 `ack ok:false` | `src/server/sequencer.ts` |
+| P0-2 | Sequencer 对进程内 `Cluster` 调同步 `tick()`、`SequencerClient.applyFrame` 也调同步 `tick()` → 挂上 needs 等异步玩法直接抛「请用 tickAsync」 | `SequencerAuthority` 增可选 `tickAsync?`，`step()` 优先 `await authority.tickAsync(dt)`（进程内 Cluster 走 `Cluster.tickAsync`，分布式后端的 `tick` 本身返回 Promise）；`SequencerClient.applyFrame` 改异步：帧按 `frameChain` 串行排队并 `await r.tickAsync(frame.dt)`；`waitForFrame/waitForNextFrame` 在异步推进完成后才 resolve | `src/server/sequencer.ts` |
+| P0-3 | handoff 是旁路操作：不进 commandLog、不随帧广播 → 在线客户端副本与离线重放都分叉 | `Cluster.handoff` / `ShardedCluster.handoff` 立刻迁移源 shard 的同时记一条保留命令 `HANDOFF_COMMAND='$handoff'`（`tick=当前待跑 tick`，内部负 seq 排在同 tick 用户命令前，args `{from,to,eid}`）进 commandLog；`Cluster.tick/tickAsync` 与 `ShardedCluster.tick` 加 **phase 0**（先执行到期 handoff 命令再 deliverInbox，目标 shard 同 tick 开头收编，与原先立即生效语义一致）；`Sequencer.step()` 用 `broadcastCursor` 按日志下标切片，tick 之间记录的 handoff 命令也会进下一帧；`Sequencer.handoff(from,to,eid)` 走串行队列；新连接快照里已有的 handoff 命令（`SequencerClient.applyFrame` 用 `tick:seq:type` 判重）不会在下一帧重复执行；`ShardedCluster.handoff` 用 `exportEntity` 回传的新 hash 刷新 `shardHashes[from]` | `src/engine/cluster.ts`、`src/engine/index.ts`、`src/server/shard-cluster.ts`、`src/server/shard-core.ts`、`src/server/sequencer.ts` |
+| P0-4 | shard 宿主 `void handleLine` / async message 并发重入 Kernel；单 shard 失败后其他 shard 已前进 → 集群撕裂 | ① `createShardCore` 内部加请求串行队列（线程宿主 + 进程宿主共用，一次只让一个请求进 Kernel；队列异常后继续接下一个）；② `ShardedCluster.tick` 用 `Promise.allSettled` 等全部在途请求落地，任一失败则置 `fault` 隔离（之后 `tick/submit/handoff` 全部抛「集群已隔离…」），新增 `async restore(snapshot)` 用各 shard 的 `loadState` 重建并恢复 tick/pending/commandLog/指纹缓存、清除隔离，可继续 tick；③ `exportEntity` 顺带回最新 `hash`。另顺手修 P1-3 的连接顺序：新连接快照发完才加入广播集 | `src/server/shard-core.ts`、`src/server/shard-cluster.ts`、`src/server/shard-server.ts`、`src/server/shard-worker.ts` |
+
+**测试**：新增 `src/__tests__/engine-p0-regressions.test.ts` 5 例 + 辅助异步模块 `src/__tests__/helpers/async-demo-modules.ts`：
+- P0-1：workerShards + 慢异步系统（150ms），`step(0)` 飞行中 `send()` → ack.tick=1，之后 step(1) 不抛且帧含该命令，客户端逐帧对账 ok；
+- P0-2：进程内 `shards` 后端 + 真实 `card-draw + pawn + needs`（parallelForEach），`SequencerClient` 逐帧对账 ok、副本 needs 真衰减；
+- P0-3：在线两个副本 + handoff 后新连接快照 + 后续帧 + 离线重放 commandLog 全部逐位一致（覆盖快照后下一帧含 handoff 不重复执行）；
+- P0-4①：直接向 `shard-server` 同一 TCP 连接并发写两条 `step`，两条都 ok 且 tick 依次为 1、2（不会撞上「并发重入」）；
+- P0-4②：WorkerCluster 一个 shard 系统抛 boom → tick 拒绝且 `fault` 隔离、后续 tick/submit 抛「已隔离」；`restore(snapshot)` 后 hash 回到快照并可继续 tick，与 `Cluster.fromSnapshot` 参照逐位一致。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **79 files / 738 passed**（引擎相关含 P0 回归 10 文件 72 例）。
+
+**本轮未修（仍按 Gemini 清单留在 P1/P2）**：card-draw 单流 `k.rng()` 与 `onDespawn` 钩子、`entities()`/`slice` 写边界、分布式 epoch 围栏（`fromEpoch/toEpoch` 仍写死 0）、`resetShard` 时钟对齐、RPC/worker 超时与 `exit` 监听、TCP/WS 鉴权与背压、每 tick 全量 stateHash/JSON 拷贝性能优化等。
