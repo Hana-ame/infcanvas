@@ -390,6 +390,26 @@ export interface EcsSystemDef {
   update?: (world: EcsWorld, dt: number) => void | Promise<void>;
 }
 
+/** ECS 玩法插件：只通过 EcsWorld 的公开面注册组件/资源/系统/命令/API/信号/消息 */
+export interface EcsModule {
+  id: string;
+  requires?: readonly string[];
+  setup(world: EcsWorld): void;
+}
+
+export type EcsMessageHandler = (world: EcsWorld, msg: EcsInMessage) => void;
+
+export interface EcsOutMessage {
+  to: string;
+  kind: string;
+  data: unknown;
+  seq: number;
+}
+
+export interface EcsInMessage extends EcsOutMessage {
+  from: string;
+}
+
 export type EcsCommandHandler = (world: EcsWorld, args: Record<string, unknown>) => void;
 
 export interface CommandRecord {
@@ -400,10 +420,59 @@ export interface CommandRecord {
 }
 
 export const ECS_SNAPSHOT_MAGIC = new TextEncoder().encode('IECS');
-export const ECS_SNAPSHOT_VERSION = 1;
+export const ECS_SNAPSHOT_VERSION = 2;
 
 function cloneArgs(args: Record<string, unknown>): Record<string, unknown> {
   return decodeValue(encodeValue(args)) as Record<string, unknown>;
+}
+
+function cloneValue(v: unknown): unknown {
+  return decodeValue(encodeValue(v));
+}
+
+/** 模块装配：requires 拓扑（缺依赖/重复/成环响亮报错；同层保持输入序） */
+function sortEcsModules(modules: readonly EcsModule[]): EcsModule[] {
+  const byId = new Map<string, EcsModule>();
+  for (const m of modules) {
+    if (byId.has(m.id)) throw new Error(`模块重复：${m.id}`);
+    byId.set(m.id, m);
+  }
+  const indeg = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const m of modules) {
+    const reqs = [...new Set(m.requires ?? [])];
+    for (const r of reqs) {
+      if (!byId.has(r)) throw new Error(`模块 ${m.id} 依赖的 ${r} 不在模块清单中`);
+      const arr = dependents.get(r);
+      if (arr) arr.push(m.id);
+      else dependents.set(r, [m.id]);
+    }
+    indeg.set(m.id, reqs.length);
+  }
+  const done = new Set<string>();
+  const out: EcsModule[] = [];
+  while (out.length < modules.length) {
+    let pick: EcsModule | undefined;
+    for (const m of modules) {
+      if (!done.has(m.id) && (indeg.get(m.id) ?? 0) === 0) {
+        pick = m;
+        break;
+      }
+    }
+    if (!pick) {
+      const cyclic = modules
+        .filter((m) => !done.has(m.id))
+        .map((m) => m.id)
+        .join(', ');
+      throw new Error(`模块依赖成环：${cyclic}`);
+    }
+    done.add(pick.id);
+    out.push(pick);
+    for (const d of dependents.get(pick.id) ?? []) {
+      indeg.set(d, (indeg.get(d) ?? 0) - 1);
+    }
+  }
+  return out;
 }
 
 export class EcsWorld {
@@ -412,6 +481,7 @@ export class EcsWorld {
   time = 0;
   nextEntityId = 1;
   nextCommandSeq = 0;
+  nextMessageSeq = 0;
 
   private readonly components = new Map<string, ComponentDef>();
   private readonly componentTables: ComponentTable[] = [];
@@ -422,6 +492,13 @@ export class EcsWorld {
   private readonly commandHandlers = new Map<string, EcsCommandHandler>();
   private readonly _commandLog: CommandRecord[] = [];
   private readonly queryCache = new Map<string, { version: number; ids: readonly number[] }>();
+  private readonly mounted: string[] = [];
+  private readonly apis = new Map<string, unknown>();
+  private readonly signalHandlers = new Map<string, ((...args: unknown[]) => unknown)[]>();
+  private readonly extensionBuckets = new Map<string, unknown[]>();
+  private readonly messageHandlers = new Map<string, EcsMessageHandler>();
+  private readonly _inbox: EcsInMessage[] = [];
+  private readonly _outbox: EcsOutMessage[] = [];
   private structureVersion = 1;
   private alive: Uint8Array = new Uint8Array(16);
 
@@ -429,8 +506,67 @@ export class EcsWorld {
     this.seed = seed >>> 0;
   }
 
-  static create(opts: { seed?: number } = {}): EcsWorld {
-    return new EcsWorld(opts.seed ?? 1);
+  static create(opts: { seed?: number; modules?: readonly EcsModule[]; setup?: (world: EcsWorld) => void } = {}): EcsWorld {
+    const w = new EcsWorld(opts.seed ?? 1);
+    if (opts.modules) w.mountAll(opts.modules);
+    opts.setup?.(w);
+    return w;
+  }
+
+  // ================= 插件装配 / API / 钩子 =================
+
+  mountAll(modules: readonly EcsModule[]): void {
+    for (const mod of sortEcsModules(modules)) this.mount(mod);
+  }
+
+  mount(mod: EcsModule): void {
+    if (this.mounted.includes(mod.id)) throw new Error(`模块已挂载：${mod.id}`);
+    mod.setup(this);
+    this.mounted.push(mod.id);
+  }
+
+  moduleIds(): readonly string[] {
+    return this.mounted;
+  }
+
+  hasModule(id: string): boolean {
+    return this.mounted.includes(id);
+  }
+
+  provide<T>(id: string, api: T): void {
+    if (this.apis.has(id)) throw new Error(`api 重复提供：${id}`);
+    this.apis.set(id, api);
+  }
+
+  api<T>(id: string): T {
+    const api = this.apis.get(id);
+    if (api === undefined) throw new Error(`api 未提供：${id}`);
+    return api as T;
+  }
+
+  tryApi<T>(id: string): T | undefined {
+    return this.apis.get(id) as T | undefined;
+  }
+
+  onSignal(name: string, fn: (...args: unknown[]) => unknown): void {
+    const arr = this.signalHandlers.get(name);
+    if (arr) arr.push(fn);
+    else this.signalHandlers.set(name, [fn]);
+  }
+
+  signal(name: string, ...args: unknown[]): unknown[] {
+    const arr = this.signalHandlers.get(name) ?? [];
+    return arr.map((fn) => fn(...args));
+  }
+
+  extend(point: string, item: unknown): void {
+    const arr = this.extensionBuckets.get(point);
+    if (arr) arr.push(item);
+    else this.extensionBuckets.set(point, [item]);
+  }
+
+  extensions<T = unknown>(point: string): readonly T[] {
+    return (this.extensionBuckets.get(point) ?? []) as T[];
   }
 
   // ================= 组件 / 资源 schema =================
@@ -674,6 +810,7 @@ export class EcsWorld {
     if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt 必须是正的有限数：${dt}`);
     this.time += dt;
     this.tickCount += 1;
+    this.flushInbox();
     for (const sys of this.resolveSystems()) {
       const r = sys.update?.(this, dt);
       if (r && typeof (r as Promise<void>).then === 'function') {
@@ -686,6 +823,7 @@ export class EcsWorld {
     if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt 必须是正的有限数：${dt}`);
     this.time += dt;
     this.tickCount += 1;
+    this.flushInbox();
     for (const sys of this.resolveSystems()) await sys.update?.(this, dt);
   }
 
@@ -739,6 +877,40 @@ export class EcsWorld {
     return this._commandLog;
   }
 
+  // ================= 跨分区消息（开放给插件的逻辑通信入口） =================
+
+  onMessage(kind: string, handler: EcsMessageHandler): void {
+    if (this.messageHandlers.has(kind)) throw new Error(`消息处理已存在：${kind}`);
+    this.messageHandlers.set(kind, handler);
+  }
+
+  /** 发一条跨分区消息：写 outbox，由宿主/Cluster 在回合边界路由，下一回合开头投递给目标分区 */
+  send(to: string, kind: string, data: unknown = null): void {
+    this._outbox.push({ to, kind, data: cloneValue(data), seq: this.nextMessageSeq++ });
+  }
+
+  /** 宿主把路由好的消息投进 inbox；下一次 tick 开头按 inbox 顺序派发 */
+  deliver(msg: EcsInMessage): void {
+    this._inbox.push(msg);
+  }
+
+  deliverMany(msgs: readonly EcsInMessage[]): void {
+    for (const m of msgs) this._inbox.push(m);
+  }
+
+  takeOutbox(): EcsOutMessage[] {
+    return this._outbox.splice(0, this._outbox.length);
+  }
+
+  private flushInbox(): void {
+    if (this._inbox.length === 0) return;
+    const inbox = this._inbox.splice(0, this._inbox.length);
+    for (const msg of inbox) {
+      const h = this.messageHandlers.get(msg.kind);
+      if (h) h(this, msg);
+    }
+  }
+
   // ================= 二进制快照 / 恢复 / 指纹 =================
 
   snapshotBinary(): Uint8Array {
@@ -751,6 +923,7 @@ export class EcsWorld {
     w.f64(this.time);
     w.u32(this.nextEntityId);
     w.u32(this.nextCommandSeq);
+    w.u32(this.nextMessageSeq);
 
     const live = this.aliveEntities();
     w.u32(live.length);
@@ -797,7 +970,10 @@ export class EcsWorld {
     return hashBytes(this.snapshotBinary());
   }
 
-  static fromBinary(bytes: Uint8Array, setup?: (world: EcsWorld) => void): EcsWorld {
+  static fromBinary(
+    bytes: Uint8Array,
+    setup?: ((world: EcsWorld) => void) | readonly EcsModule[],
+  ): EcsWorld {
     if (bytes.length < 8) throw new Error('ECS 快照太短');
     const bodyLen = bytes.length - 4;
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -818,12 +994,14 @@ export class EcsWorld {
     const time = r.f64();
     const nextEntityId = r.u32();
     const nextCommandSeq = r.u32();
+    const nextMessageSeq = r.u32();
 
     const world = new EcsWorld(seed);
     world.tickCount = tickCount;
     world.time = time;
     world.nextEntityId = nextEntityId;
     world.nextCommandSeq = nextCommandSeq;
+    world.nextMessageSeq = nextMessageSeq;
     world.ensureAlive(nextEntityId);
 
     const liveCount = r.u32();
@@ -878,7 +1056,8 @@ export class EcsWorld {
     world.structureVersion++;
 
     // setup 只应注册系统/命令/重新声明 schema（不要生成实体）；资源初始值在 setup 后按快照值覆盖
-    if (setup) setup(world);
+    if (typeof setup === 'function') setup(world);
+    else if (setup) world.mountAll(setup as readonly EcsModule[]);
     for (const { col, value } of resValues) col.setValue(0, value);
     return world;
   }

@@ -28,11 +28,17 @@ export type {
 export { createKernelState, ID_STRIDE } from './state';
 export type { Entity, KernelState, LogEvent, InMessage, OutMessage } from './state';
 export { EcsWorld, ComponentTable, FieldColumn } from './ecs/world';
+export { EcsCluster, compareEcsHashes } from './ecs/cluster';
+export type { EcsClusterHashes, EcsShardSpec } from './ecs/cluster';
 export type {
   ColumnStorage,
   CommandRecord,
   ComponentDef,
   EcsCommandHandler,
+  EcsInMessage,
+  EcsMessageHandler,
+  EcsModule,
+  EcsOutMessage,
   EcsSystemDef,
   FieldType,
   ResourceDef,

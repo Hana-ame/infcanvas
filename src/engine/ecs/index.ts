@@ -27,7 +27,13 @@ export type {
   CommandRecord,
   ComponentDef,
   EcsCommandHandler,
+  EcsInMessage,
+  EcsMessageHandler,
+  EcsModule,
+  EcsOutMessage,
   EcsSystemDef,
   FieldType,
   ResourceDef,
 } from './world';
+export { EcsCluster, compareEcsHashes } from './cluster';
+export type { EcsClusterHashes, EcsShardSpec } from './cluster';
