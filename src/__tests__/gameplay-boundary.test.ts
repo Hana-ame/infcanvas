@@ -26,8 +26,19 @@ function walk(dir: string): string[] {
   for (const ent of readdirSync(dir, { withFileTypes: true })) {
     const p = join(dir, ent.name);
     if (ent.isDirectory()) out.push(...walk(p));
-    else if (ent.name.endsWith('.ts')) out.push(p);
+    else if (/\.(?:ts|mts|cts|js|mjs)$/.test(ent.name)) out.push(p);
   }
+  return out;
+}
+
+/** 收集静态 import/export from、副作用 import '...'、动态 import('...')、require('...') 的模块说明符 */
+function importSpecifiers(src: string): string[] {
+  const out: string[] = [];
+  for (const m of src.matchAll(/\b(?:import|export)\s+(?:type\s+)?(?:[^'"]*?\sfrom\s+)?['"]([^'"]+)['"]/g)) out.push(m[1]);
+  for (const m of src.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) out.push(m[1]);
+  for (const m of src.matchAll(/\bimport\s*\(\s*`([^`]+)`\s*\)/g)) out.push(m[1]);
+  for (const m of src.matchAll(/\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) out.push(m[1]);
+  for (const m of src.matchAll(/\brequire\s*\(\s*`([^`]+)`\s*\)/g)) out.push(m[1]);
   return out;
 }
 
@@ -55,8 +66,7 @@ describe('边界：src/gameplays/** 插件只 import 引擎 / 公共契约 / 自
       const isCompositionRoot = rel === 'needs/worker-entry.ts';
       const isContracts = isContractsTarget(f);
       const src = readFileSync(f, 'utf8');
-      for (const m of src.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
-        const imp = m[1];
+      for (const imp of importSpecifiers(src)) {
         checked++;
         if (!imp.startsWith('.')) {
           bad.push(`${rel}: 非相对 import ${imp}`);
