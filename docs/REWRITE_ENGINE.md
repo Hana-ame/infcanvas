@@ -628,6 +628,8 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 
 **新增补测**：`engine-hardening.test.ts` 25 例（原用例追加 `null` 非对象 JSON 断开、同包多行拒后不再处理 auth、拒绝后正常 Token 客户端仍能连上调 `info` 证明进程未被崩掉）。
 
+**Gemini 第九轮复验**：因附件压缩包只返文件清单，改贴 `5a32e2a` 完整 diff 复核（会话 `https://gemini.google.com/app/d2e288f5b65152c5`）：5 项（P1 非对象 JSON、同包多行拒后不分发、定时器清理、超时/上限正数有限校验、新增断言）**全部闭环**，新引入 P0/P1=0，**5a32e2a 仍可作独立旁路底座合入**。仅提 1 个极低概率 P2：`rejectAndClose` 若被重复调用会重复挂强关 timer/close 监听，建议开头幂等返回。已在 `rejectAndClose` 首行加 `if (rejectedSockets.has(socket)) return;` 防卫（未再复审，属提前返回一行）。
+
 **仍未处理（剩余项）**：`commandLog` 压缩 / 定期 checkpoint；可观测性 `stats()`；TLS/mTLS。
 
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **83 files / 781 passed**（纯引擎分支）。

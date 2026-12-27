@@ -56,6 +56,7 @@ function rejectAndClose(
   reply: { rid?: number; error: string },
   maxWriteBytes: number,
 ): void {
+  if (rejectedSockets.has(socket)) return;
   rejectedSockets.add(socket);
   writeReply(socket, { rid: reply.rid, ok: false, error: reply.error }, maxWriteBytes);
   if (socket.destroyed) return;
