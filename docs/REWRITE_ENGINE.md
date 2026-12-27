@@ -560,3 +560,21 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 16. `Sequencer.restore` 覆盖 `workerShards` 后端：故障恢复后重推快照、副本继续对账。
 
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **82 files / 770 passed**（纯引擎分支 `rewrite/v4-core`，基线 81/754 + 本批新增 16 例）。
+
+### 6.19 Gemini 第六轮复审 + P1 并发鉴权竞态修复（2026-12-27 追加）
+
+**第六轮结论**：Gemini 基于导入的 `rewrite/v4-core`（含 `e2eb511`）逐文件复核：P1-1~P1-4 与 `abb25ef` 遗留两行均实质闭环，**P0 = 0**，可作独立旁路底座合入（不替换 main）；新抓 **1 个 P1**（`RpcShardClient.ensureSocket()` 在 auth 往返完成前置 `connected = true`，并发 `ensureSocket()/call()` 会提前放行并发出未鉴权请求，仅在启用 authToken 的 TCP 建连/重连窗口触发）与 8 个非阻断 P2。
+
+| 项 | 修法 | 落点 |
+|---|---|---|
+| P1 `RpcShardClient` auth 竞态 | `connected = true` 移入 `finishConnect()`（仅在 auth 成功后置位）；auth 在途时并发 `ensureSocket()` 走 `this.connecting` 等待同一 Promise，不会绕过 | `src/server/remote-cluster.ts` |
+| P2 子进程隐式继承 `SHARD_AUTH_TOKEN` | `spawnShardProcess` 未传 `authToken` 时显式 `delete env.SHARD_AUTH_TOKEN`，避免父进程环境变量导致服务端开鉴权而客户端未带 | `src/server/shard-process.ts` |
+| P2 `SequencerClient.connect` 丢 close code / 超时泄漏 socket | 记录对端 WS close code/reason（暴露 `closeCode`），1008 拒绝时报「连接被拒绝（1008：…）」；等快照超时/错误主动 `ws.terminate()` 关闭底层连接 | `src/server/sequencer.ts` |
+| P2 断连后排队命令仍提交 | `onClientMessage` 的 enqueue 任务开头检查 `ws.readyState !== WebSocket.OPEN` 直接返回（不会把幽灵命令写进权威状态） | `src/server/sequencer.ts` |
+| P2 `shard-core` 第二道围栏丢弃数未回传 | `step` 返回 `droppedStale`；`ShardedCluster` 汇总进 `droppedStaleCount`；协议文档同步 | `src/server/shard-core.ts`、`src/server/shard-cluster.ts` |
+
+**新增补测**（`engine-hardening.test.ts` 16 → 20 例）：① auth 往返期间并发 `call()/ensureSocket()` 必须等待鉴权完成；② `RemoteCluster + shard-server resetShard` 端到端；③ `shard-core step` 过期 `toEpoch` 直测 + `droppedStale` 回传；④ `SequencerClient.connect` 等快照超时主动清理连接（另将错 token 断言收紧为 1008 拒绝文案）。
+
+**仍未处理（第二梯队，P2 非阻断）**：`WorkerCluster` 启动 ready 超时与 `SequencerOptions.timeoutMs` 透传、`shard-server` 鉴权失败不断开/未鉴权前 64MB 行缓冲、`isLoopbackHost` 三处复用统一、热路径 `stateHash`/JSON 深拷贝性能（structuredClone/脏标记）、`commandLog` 压缩/定期 checkpoint、TLS/mTLS。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **82 files / 774 passed**（纯引擎分支，新增 4 例）。

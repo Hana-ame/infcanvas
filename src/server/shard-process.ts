@@ -74,6 +74,7 @@ export async function spawnShardProcess(opts: SpawnShardProcessOptions): Promise
   const entry = fileURLToPath(new URL('./shard-server.ts', import.meta.url));
   const env = { ...process.env };
   if (opts.authToken && opts.authToken.length > 0) env.SHARD_AUTH_TOKEN = opts.authToken;
+  else delete env.SHARD_AUTH_TOKEN; // 不隐式继承父进程 Token，避免子进程配置与客户端不一致
   const child = spawn(process.execPath, ['--import', tsxImportSpecifier(), entry, JSON.stringify(cfg)], {
     cwd: process.cwd(),
     stdio: ['ignore', 'pipe', 'pipe'],

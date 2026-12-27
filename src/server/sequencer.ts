@@ -442,6 +442,8 @@ export class Sequencer {
     // 不会把命令贴到已经被抽空的旧 tick 上变成过期命令。
     void this.enqueue(() => {
       try {
+        // 已断开的连接排队中的命令不再落进权威状态（避免幽灵命令）
+        if (ws.readyState !== WebSocket.OPEN) return;
         if (typeof msg.type !== 'string' || msg.type === '') throw new Error('命令 type 必须是非空字符串');
         // 保留内部命令（handoff）只允许服务端代码经 Sequencer.handoff() 发起，客户端一律拒绝（不受白名单是否配置影响）
         if (msg.type === HANDOFF_COMMAND) throw new Error(`保留命令不允许客户端发送：${msg.type}`);
@@ -510,14 +512,19 @@ export class SequencerClient {
   readonly checks: ReplicaCheck[] = [];
   lastServerFrame: SequencerFrame | null = null;
   closed = false;
+  /** 对端关闭握手时的 WS close code（如 1008=鉴权/策略拒绝；本地 close() 为 null） */
+  closeCode: number | null = null;
+  private closeReason = '';
 
   private constructor(ws: WebSocket, specs: readonly ShardSpec[], timeoutMs: number) {
     this.ws = ws;
     this.specs = specs;
     this.timeoutMs = timeoutMs;
     ws.on('message', (data) => this.onMessage(data.toString()));
-    ws.on('close', () => {
+    ws.on('close', (code, reason) => {
       this.closed = true;
+      this.closeCode = code;
+      this.closeReason = reason ? reason.toString() : '';
       this.rejectPendingWaiters();
     });
     ws.on('error', () => {});
@@ -528,7 +535,15 @@ export class SequencerClient {
     const ws = new WebSocket(url, opts.token ? { headers: { authorization: `Bearer ${opts.token}` } } : undefined);
     const client = new SequencerClient(ws, opts.specs, timeoutMs);
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`等待 Sequencer 快照超时（${timeoutMs}ms）`)), timeoutMs);
+      const timer = setTimeout(() => {
+        // 超时必须主动关闭底层连接，避免每次握手超时都泄漏一个悬挂 socket/服务端连接
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+        reject(new Error(`等待 Sequencer 快照超时（${timeoutMs}ms）`));
+      }, timeoutMs);
       client.snapshotWaiter = () => {
         clearTimeout(timer);
         if (client.snapshotError) reject(client.snapshotError);
@@ -536,6 +551,11 @@ export class SequencerClient {
       };
       ws.once('error', (err) => {
         clearTimeout(timer);
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
         reject(err instanceof Error ? err : new Error(String(err)));
       });
     });
@@ -701,7 +721,10 @@ export class SequencerClient {
 
   /** 立刻拒绝所有等待中的 ack / 帧 / 快照等待者（本端 close() 或对端断开都调用，不依赖对端回 close 帧） */
   private rejectPendingWaiters(): void {
-    const closedErr = new Error('连接已关闭');
+    const closedErr =
+      this.closeCode === 1008
+        ? new Error(`连接被拒绝（1008：${this.closeReason || 'unauthorized'}）`)
+        : new Error('连接已关闭');
     for (const a of this.acks.values()) a.reject(closedErr);
     this.acks.clear();
     for (const w of this.tickWaiters) w.reject(closedErr);
@@ -709,7 +732,10 @@ export class SequencerClient {
     for (const w of this.frameWaiters) w.reject(closedErr);
     this.frameWaiters = [];
     if (this.snapshotWaiter) {
-      this.snapshotError = new Error('连接已关闭（未收到快照）');
+      this.snapshotError =
+        this.closeCode === 1008
+          ? new Error(`连接被拒绝（1008：${this.closeReason || 'unauthorized'}）`)
+          : new Error('连接已关闭（未收到快照）');
       const w = this.snapshotWaiter;
       this.snapshotWaiter = null;
       w();

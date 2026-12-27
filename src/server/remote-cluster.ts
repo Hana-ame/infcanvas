@@ -118,7 +118,8 @@ export class RpcShardClient implements ShardCaller {
         }
         if (this.pendingSocket === socket) this.pendingSocket = null;
         this.socket = socket;
-        this.connected = true;
+        // 注意：connected 必须等 auth 往返成功（finishConnect）后才置 true，
+        // 否则 auth 在途时并发 ensureSocket() 会提前放行并把未鉴权请求发出去
         this.buf = '';
         socket.setEncoding('utf8');
         socket.on('data', (chunk: string) => {
@@ -136,6 +137,7 @@ export class RpcShardClient implements ShardCaller {
           settled = true;
           clearTimeout(timer);
           this.connecting = null;
+          this.connected = true;
           resolve();
         };
         if (this.authToken) {

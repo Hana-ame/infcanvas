@@ -11,10 +11,11 @@
  *         shard-server + RemoteCluster 共享 Token 自动握手、未鉴权被拒、重启自动重连重鉴权+restore；非回环无 Token fail-closed
  *  - P1-4 WorkerCluster RPC 超时快速拒绝并隔离；Sequencer.restore 覆盖 workerShards 后端
  */
+import { createServer as httpCreateServer } from 'node:http';
 import { createServer as netServer, type AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { WebSocket as WsClient } from 'ws';
+import { WebSocket as WsClient, WebSocketServer as WsServer } from 'ws';
 import {
   Cluster,
   compareHashes,
@@ -28,6 +29,7 @@ import { WorkerCluster } from '../server/cluster-worker';
 import { RpcShardClient, RemoteCluster } from '../server/remote-cluster';
 import { Sequencer, SequencerClient } from '../server/sequencer';
 import { ShardedCluster, type ShardCaller } from '../server/shard-cluster';
+import { createShardCore } from '../server/shard-core';
 import { writeReply } from '../server/shard-server';
 import { spawnShardProcess, spawnShardProcesses, type ShardProcessHandle } from '../server/shard-process';
 import { createAsyncDemoModules } from './helpers/async-demo-modules';
@@ -183,6 +185,40 @@ describe('P1-1 分布式 epoch 围栏与 resetShard', () => {
     expect(c.fault).toBeNull();
   });
 
+  it('shard-core step 第二道围栏直测：过期 toEpoch inbox 丢弃并回传 droppedStale，新世代消息正常消费', async () => {
+    const core = await createShardCore({
+      shardId: 'A',
+      seed: 318,
+      modulesEntry: demoEntry,
+      modulesConfig: { peer: 'B' },
+    });
+    type StepRes = { epoch: number; droppedStale: number };
+    const stale = (await core.handle({
+      op: 'step',
+      dt: 0.1,
+      commands: [],
+      inbox: [{ from: 'B', fromEpoch: 0, toEpoch: 9, kind: 'demo.pulse', data: { text: 'stale', tick: 0 }, seq: 1 }],
+    })) as StepRes;
+    expect(stale.droppedStale).toBe(1);
+    const fresh = (await core.handle({
+      op: 'step',
+      dt: 0.1,
+      commands: [],
+      inbox: [{ from: 'B', fromEpoch: 0, toEpoch: 0, kind: 'demo.pulse', data: { text: 'ok', tick: 1 }, seq: 2 }],
+    })) as StepRes;
+    expect(fresh.droppedStale).toBe(0);
+    const reset = (await core.handle({ op: 'resetShard', seed: 999 })) as { epoch: number };
+    expect(reset.epoch).toBe(1);
+    const afterReset = (await core.handle({
+      op: 'step',
+      dt: 0.1,
+      commands: [],
+      inbox: [{ from: 'B', fromEpoch: 0, toEpoch: 0, kind: 'demo.pulse', data: { text: 'old', tick: 2 }, seq: 3 }],
+    })) as StepRes;
+    expect(afterReset.epoch).toBe(1);
+    expect(afterReset.droppedStale).toBe(1);
+  });
+
   it('Sequencer.resetShard：串行执行并向在线客户端重推快照，副本对账继续成立', async () => {
     const sp = demoSpects();
     const seq = await Sequencer.start({ seed: 303, dt: 0.5, shards: sp, autoTick: false, allowCommands: ['spawn'] });
@@ -301,6 +337,23 @@ describe('abb25ef 遗留分支补测：并发 handoff/restore 快照作废、clo
       await seq.stop();
     }
   }, 20000);
+
+  it('SequencerClient.connect 等快照超时：主动 terminate 底层连接（不泄漏悬挂 socket）', async () => {
+    const srv = httpCreateServer((_req, res) => res.end('ok'));
+    const wss = new WsServer({ server: srv });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+    try {
+      await expect(
+        SequencerClient.connect(`ws://127.0.0.1:${port}`, { specs: demoSpects(), timeoutMs: 150 }),
+      ).rejects.toThrow(/等待 Sequencer 快照超时/);
+      await waitUntil(() => wss.clients.size === 0, '超时后服务端连接被清理', 1500);
+    } finally {
+      for (const c of wss.clients) c.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  }, 10000);
 
   it('SequencerClient.send 时 ws.send 同步抛错：立刻 reject 且清理 acks（不泄漏 timer）', async () => {
     const sp = demoSpects();
@@ -425,6 +478,85 @@ describe('P1-2 慢客户端背压、消息/队列/缓冲上限', () => {
     }
   }, 20000);
 
+  it('RpcShardClient 启用 Token 时：auth 往返期间并发 call()/ensureSocket() 必须等待鉴权完成，不能提前发未鉴权请求', async () => {
+    const ops: string[] = [];
+    let releaseAuth!: () => void;
+    const authGate = new Promise<void>((r) => (releaseAuth = r));
+    const sockets: import('node:net').Socket[] = [];
+    const srv = netServer((sock) => {
+      sockets.push(sock);
+      sock.setEncoding('utf8');
+      let buf = '';
+      sock.on('data', (chunk: string) => {
+        buf += chunk;
+        let nl: number;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line) as { rid: number; op: string };
+          ops.push(msg.op);
+          if (msg.op === 'auth') {
+            void authGate.then(() => sock.write(JSON.stringify({ rid: msg.rid, ok: true, result: { ok: true } }) + '\n'));
+          } else if (msg.op === 'info') {
+            sock.write(JSON.stringify({ rid: msg.rid, ok: true, result: { hash: 'ok', epoch: 0 } }) + '\n');
+          }
+        }
+      });
+      sock.on('error', () => {});
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+    try {
+      const c = new RpcShardClient('127.0.0.1', port, 2000, 'token-319');
+      try {
+        const ensureP = c.ensureSocket();
+        await waitUntil(() => ops.includes('auth'), '服务端收到 auth');
+        // auth 还没回包：并发 call() 与再次 ensureSocket() 都必须挂起等待，不能提前发出 info
+        const infoP = c.call<{ hash: string }>('info');
+        const ensure2 = c.ensureSocket();
+        await sleep(30);
+        expect(ops).toEqual(['auth']);
+        releaseAuth();
+        await ensureP;
+        await ensure2;
+        const info = await infoP;
+        expect(info.hash).toBe('ok');
+        expect(ops).toEqual(['auth', 'info']);
+      } finally {
+        await c.close();
+      }
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  }, 10000);
+
+  it('RemoteCluster + shard-server resetShard 端到端：epoch+1、旧 pending 作废、新世界清空且后续 tick 正常', async () => {
+    const seed = 320;
+    const dist = await spawnShardProcesses({ seed, shards: demoWorkerShards() });
+    try {
+      dist.cluster.submit({ tick: 0, seq: 1, target: 'A', type: 'spawn', args: { name: 'x' } });
+      await dist.cluster.tick(0.5);
+      const eid = (await dist.cluster.snapshot()).shards.A.entities[0].id;
+      await dist.cluster.handoff('A', 'B', eid);
+      expect(await dist.cluster.epochOf('B')).toBe(0);
+      expect((await dist.cluster.snapshot()).pending.B).toHaveLength(1);
+      await dist.cluster.resetShard('B', { seed: 888 });
+      expect(dist.cluster.epochOf('B')).toBe(1);
+      expect(dist.cluster.droppedStaleCount).toBe(1);
+      expect((await dist.cluster.snapshot()).pending.B).toHaveLength(0);
+      expect((await dist.cluster.snapshot()).shards.B.entities).toHaveLength(0);
+      await dist.cluster.tick(0.5);
+      expect(dist.cluster.fault).toBeNull();
+      dist.cluster.submit({ tick: 2, seq: 2, target: 'B', type: 'spawn', args: { name: 'fresh' } });
+      await dist.cluster.tick(0.5);
+      expect((await dist.cluster.snapshot()).shards.B.entities.map((e) => e.name)).toEqual(['fresh']);
+    } finally {
+      await dist.stop();
+    }
+  }, 30000);
+
   it('shard-server writeReply 写缓冲超限直接 destroy；RpcShardClient 回复缓冲超过小阈值丢弃连接', async () => {
     const destroy = vi.fn();
     const write = vi.fn();
@@ -486,7 +618,7 @@ describe('P1-3 Token 鉴权：Sequencer WS + shard TCP 共享 Token / 重启重�
       expect(badInfo.code).toBe(1008);
       expect(badInfo.messages).toBe(0);
 
-      await expect(SequencerClient.connect(seq.url, { specs: sp, token: 'wrong' })).rejects.toThrow(/连接已关闭/);
+      await expect(SequencerClient.connect(seq.url, { specs: sp, token: 'wrong' })).rejects.toThrow(/连接被拒绝（1008/);
 
       // Bearer header 正确
       c = await SequencerClient.connect(seq.url, { specs: sp, token });

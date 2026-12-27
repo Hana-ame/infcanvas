@@ -208,7 +208,14 @@ export abstract class ShardedCluster {
 
       // 3) 各 shard 并行推进（真多核 / 真多进程落点）；用 allSettled 等全部在途请求落地，
       //    任一 shard 失败则隔离整个集群（避免部分 shard 已前进、全局 tick 没前进的撕裂状态）
-      type StepReply = { outbox: OutMessage[]; hash: string; tick: number; epoch?: number };
+      type StepReply = {
+  outbox: OutMessage[];
+  hash: string;
+  tick: number;
+  epoch?: number;
+  /** 宿主 shard-core 第二道围栏丢弃的过期 inbox 条数（归入 droppedStaleCount） */
+  droppedStale?: number;
+};
       const settled = await Promise.allSettled(
         this.shardIds.map((id) =>
           this.call<StepReply>(id, 'step', {
@@ -229,6 +236,7 @@ export abstract class ShardedCluster {
         const reply = stepReplies[i];
         this.shardHashes[id] = reply.hash;
         if (typeof reply.epoch === 'number') this.shardEpochs[id] = reply.epoch;
+        if (typeof reply.droppedStale === 'number') this._droppedStale += reply.droppedStale;
       });
       // 收完所有 shard 的新 epoch 后再统一盖目标章（避免对端本 tick 也刚 reset/递增时盖旧值）
       this.shardIds.forEach((id, i) => {
