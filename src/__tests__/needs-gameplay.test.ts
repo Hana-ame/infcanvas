@@ -16,10 +16,11 @@ import { Cluster, Kernel, type GameplayModule } from '../engine';
 import { createCardDrawModule, getCardDraw } from '../gameplays/card-draw';
 import { createNeedsModule, getNeeds, type NeedsValues } from '../gameplays/needs';
 import { createPawnModule, getPawn } from '../gameplays/pawn';
+import { createStockpileModule } from '../gameplays/stockpile';
 import { NodeParallelExecutor } from '../server/parallel-node';
 
 function mk(): GameplayModule[] {
-  return [createCardDrawModule(), createPawnModule(), createNeedsModule()];
+  return [createCardDrawModule(), createPawnModule(), createStockpileModule(), createNeedsModule()];
 }
 
 const fullNeeds = (p: Partial<NeedsValues> = {}): NeedsValues => ({ food: 90, rest: 90, mood: 70, san: 90, ...p });

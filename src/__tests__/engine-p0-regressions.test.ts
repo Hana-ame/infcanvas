@@ -18,6 +18,7 @@ import {
 } from '../engine';
 import { createCardDrawModule } from '../gameplays/card-draw';
 import { createNeedsModule, getNeeds } from '../gameplays/needs';
+import { createStockpileModule } from '../gameplays/stockpile';
 import { createPawnModule } from '../gameplays/pawn';
 import { Sequencer, SequencerClient } from '../server/sequencer';
 import { WorkerCluster } from '../server/cluster-worker';
@@ -76,8 +77,8 @@ describe('P0 回归：Gemini Neon 共同审阅提出的 4 个硬伤', () => {
 
   it('P0-2 进程内 shards 后端 + needs（parallelForEach）：权威与客户端副本都异步推进，逐帧对账 ok', async () => {
     const specs: ShardSpec[] = [
-      { id: 'A', modules: [createCardDrawModule(), createPawnModule(), createNeedsModule()] },
-      { id: 'B', modules: [createCardDrawModule(), createPawnModule(), createNeedsModule()] },
+      { id: 'A', modules: [createCardDrawModule(), createPawnModule(), createStockpileModule(), createNeedsModule()] },
+      { id: 'B', modules: [createCardDrawModule(), createPawnModule(), createStockpileModule(), createNeedsModule()] },
     ];
     const seq = await Sequencer.start({
       seed: 41,

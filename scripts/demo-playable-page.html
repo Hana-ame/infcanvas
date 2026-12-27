@@ -108,9 +108,9 @@ var V4 = (() => {
   };
   var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-  // .tmp-playable-entry.ts
-  var tmp_playable_entry_exports = {};
-  __export(tmp_playable_entry_exports, {
+  // .tmp-entry.ts
+  var tmp_entry_exports = {};
+  __export(tmp_entry_exports, {
     Cluster: () => Cluster,
     HANDOFF_COMMAND: () => HANDOFF_COMMAND,
     HANDOFF_KIND: () => HANDOFF_KIND,
@@ -119,14 +119,19 @@ var V4 = (() => {
     PATCH_REMOVE: () => PATCH_REMOVE,
     compareHashes: () => compareHashes,
     createCardDrawModule: () => createCardDrawModule,
+    createGatheringModule: () => createGatheringModule,
     createKernelState: () => createKernelState,
     createNeedsModule: () => createNeedsModule,
     createPawnModule: () => createPawnModule,
+    createStockpileModule: () => createStockpileModule,
+    createWorldModule: () => createWorldModule,
     deriveShardSeed: () => deriveShardSeed,
     entityRndStream: () => entityRndStream,
     getCardDraw: () => getCardDraw,
     getNeeds: () => getNeeds,
     getPawn: () => getPawn,
+    getStockpile: () => getStockpile,
+    getWorld: () => getWorld,
     hashValue: () => hashValue,
     randStream: () => randStream,
     stableStringify: () => stableStringify,
@@ -1197,6 +1202,160 @@ var V4 = (() => {
     };
   }
 
+  // src/gameplays/stockpile/index.ts
+  var STOCKPILE_MODULE_ID = "stockpile";
+  var STOCK_FOOD = "food";
+  var STOCK_WOOD = "wood";
+  function getStockpile(k) {
+    return k.api(STOCKPILE_MODULE_ID);
+  }
+  function createStockpileModule(opts = {}) {
+    const initial = { ...opts.initial ?? {} };
+    return {
+      id: STOCKPILE_MODULE_ID,
+      setup(k) {
+        const state = k.slice(STOCKPILE_MODULE_ID, () => ({ counts: { ...initial } }));
+        const add = (key, n) => {
+          if (typeof key !== "string" || key === "" || !Number.isFinite(n) || n === 0) return;
+          state.counts[key] = (state.counts[key] ?? 0) + n;
+        };
+        k.onCommand("addFood", (_kk, args) => {
+          const n = Number(args.n);
+          if (Number.isFinite(n)) add(STOCK_FOOD, n);
+        });
+        k.onCommand("addStock", (_kk, args) => {
+          if (typeof args.key !== "string") return;
+          const n = Number(args.n);
+          if (Number.isFinite(n)) add(args.key, n);
+        });
+        const api = {
+          add,
+          count: (key) => state.counts[key] ?? 0,
+          take(key, n) {
+            if (!Number.isFinite(n) || n < 0) return false;
+            const cur = state.counts[key] ?? 0;
+            if (cur < n) return false;
+            state.counts[key] = cur - n;
+            return true;
+          }
+        };
+        k.provide(STOCKPILE_MODULE_ID, api);
+      }
+    };
+  }
+
+  // src/gameplays/world/index.ts
+  var WORLD_MODULE_ID = "world";
+  var DEFAULT_AMOUNT = { berry: 4, tree: 5 };
+  function getWorld(k) {
+    return k.api(WORLD_MODULE_ID);
+  }
+  function posOf(actor) {
+    const p = actor.pos;
+    return p && typeof p.x === "number" && typeof p.y === "number" ? p : { x: 0, y: 0 };
+  }
+  function createWorldModule(opts = {}) {
+    const defaultRegrowSec = opts.regrowSec ?? 90;
+    const defaultAmount = {
+      berry: opts.defaultAmount?.berry ?? DEFAULT_AMOUNT.berry,
+      tree: opts.defaultAmount?.tree ?? DEFAULT_AMOUNT.tree
+    };
+    const initialFeatures = opts.initialFeatures ?? [];
+    return {
+      id: WORLD_MODULE_ID,
+      requires: ["pawn"],
+      setup(k) {
+        const pawn = getPawn(k);
+        const state = k.slice(WORLD_MODULE_ID, () => ({ seeded: false }));
+        pawn.addSpawnHook((actor) => {
+          if (!actor.pos) actor.pos = { x: 0, y: 0 };
+        });
+        function addFeature(type, x, y, o = {}) {
+          const amount = o.amount ?? defaultAmount[type];
+          const regrowSec = o.regrowSec ?? defaultRegrowSec;
+          return k.spawn("feature", {
+            type,
+            x,
+            y,
+            amount,
+            maxAmount: amount,
+            regrowSec,
+            regrowAt: -1
+          });
+        }
+        if (!state.seeded) {
+          for (const f of initialFeatures) addFeature(f.type, f.x, f.y, { amount: f.amount, regrowSec: f.regrowSec });
+          state.seeded = true;
+        }
+        const regrowSys = {
+          id: "world.regrow.sys",
+          update(kk) {
+            const now = kk.state.time;
+            for (const f of kk.entities("feature")) {
+              const amount = Number(f.amount);
+              const regrowAt = Number(f.regrowAt);
+              if (amount <= 0 && regrowAt >= 0 && now >= regrowAt) {
+                f.amount = Number(f.maxAmount);
+                f.regrowAt = -1;
+              }
+            }
+          }
+        };
+        k.addSystem(regrowSys);
+        const api = {
+          addFeature,
+          features(type) {
+            if (type === void 0) return k.entities("feature");
+            return k.entities("feature").filter((e) => e.type === type);
+          },
+          nearestFeature(type, x, y, maxRadius) {
+            let best = null;
+            let bestD = Infinity;
+            for (const f of k.entities("feature")) {
+              if (f.type !== type) continue;
+              if (!(Number(f.amount) > 0)) continue;
+              const d = Math.hypot(Number(f.x) - x, Number(f.y) - y);
+              if (d > maxRadius) continue;
+              if (d < bestD || d === bestD && best !== null && f.id < best.id) {
+                bestD = d;
+                best = f;
+              }
+            }
+            return best;
+          },
+          moveToward(actor, tx, ty, maxDist) {
+            if (!actor.pos) actor.pos = { x: 0, y: 0 };
+            const pos = actor.pos;
+            const dx = tx - pos.x;
+            const dy = ty - pos.y;
+            const d = Math.hypot(dx, dy);
+            const step = Math.max(0, maxDist);
+            if (d <= step || d === 0) {
+              pos.x = tx;
+              pos.y = ty;
+              return 0;
+            }
+            pos.x += dx / d * step;
+            pos.y += dy / d * step;
+            return d - step;
+          },
+          takeOne(featureId) {
+            const f = k.entity(featureId);
+            if (!f || f.kind !== "feature") return -1;
+            const amount = Number(f.amount);
+            if (!(amount > 0)) return -1;
+            const left = amount - 1;
+            f.amount = left;
+            const regrowSec = Number(f.regrowSec);
+            if (left <= 0 && regrowSec > 0) f.regrowAt = k.state.time + regrowSec;
+            return Math.max(0, left);
+          }
+        };
+        k.provide(WORLD_MODULE_ID, api);
+      }
+    };
+  }
+
   // src/gameplays/needs/index.ts
   var NEEDS_MODULE_ID = "needs";
   var DEFAULTS = {
@@ -1241,13 +1400,14 @@ var V4 = (() => {
     const initialNeeds = { ...DEFAULTS.initialNeeds, ...opts.initialNeeds ?? {} };
     return {
       id: NEEDS_MODULE_ID,
-      // pawn = 棋子生命周期基座（生成 / 销毁 / enroll 都归它）；本模块只挂 addSpawnHook 给新棋子补默认四维
-      requires: ["card-draw", "pawn"],
+      // pawn = 棋子生命周期基座；stockpile = 共享库存（食物在库存里，吃什么 / 采什么共用一本账）
+      requires: ["card-draw", "pawn", "stockpile"],
       parallelTasks: { "needs.decay": needsDecayTask },
       setup(k) {
         const cd = getCardDraw(k);
         const pawn = getPawn(k);
-        const stock = k.slice(NEEDS_MODULE_ID, () => ({ food: opts.initialFood ?? 0 }));
+        const stock = getStockpile(k);
+        const stockFood = () => stock.count(STOCK_FOOD);
         pawn.addSpawnHook((actor) => {
           const partial = actor.needs ?? {};
           actor.needs = { ...initialNeeds, ...partial };
@@ -1311,16 +1471,15 @@ var V4 = (() => {
           duration: 4,
           condition: (actor) => {
             const n = actor.needs;
-            return !!n && n.food < 95 && stock.food > 0;
+            return !!n && n.food < 95 && stockFood() > 0;
           },
           action(actor) {
             const n = actor.needs;
             if (!n) return;
-            if (stock.food <= 0) {
+            if (!stock.take(STOCK_FOOD, 1)) {
               cd.finish(actor.id);
               return;
             }
-            stock.food -= 1;
             n.food = clamp100(n.food + eatFoodGain);
             n.mood = clamp100(n.mood + eatMoodGain);
             cd.finish(actor.id);
@@ -1343,10 +1502,6 @@ var V4 = (() => {
             if (n.rest >= 98) cd.finish(actor.id);
           }
         });
-        k.onCommand("addFood", (_kk, args) => {
-          const n = Number(args.n);
-          if (Number.isFinite(n)) stock.food += n;
-        });
         const api = {
           needsOf,
           setNeeds(eid, patch) {
@@ -1359,15 +1514,79 @@ var V4 = (() => {
             return true;
           },
           addFood(n) {
-            stock.food += n;
+            stock.add(STOCK_FOOD, n);
           },
-          food: () => stock.food
+          food: () => stockFood()
         };
         k.provide(NEEDS_MODULE_ID, api);
       }
     };
   }
-  return __toCommonJS(tmp_playable_entry_exports);
+
+  // src/gameplays/gathering/index.ts
+  var GATHERING_MODULE_ID = "gathering";
+  var DEFAULTS2 = { magnetRadius: 10, workRadius: 1.5, moveSpeed: 4.5 };
+  function createGatheringModule(opts = {}) {
+    const magnetRadius = opts.magnetRadius ?? DEFAULTS2.magnetRadius;
+    const workRadius = opts.workRadius ?? DEFAULTS2.workRadius;
+    const moveSpeed = opts.moveSpeed ?? DEFAULTS2.moveSpeed;
+    return {
+      id: GATHERING_MODULE_ID,
+      requires: ["card-draw", "pawn", "world", "stockpile"],
+      setup(k) {
+        const cd = getCardDraw(k);
+        const world = getWorld(k);
+        const stock = getStockpile(k);
+        function work(actor, ftype, stockKey, dt) {
+          const pos = posOf(actor);
+          const f = world.nearestFeature(ftype, pos.x, pos.y, magnetRadius);
+          if (!f) {
+            cd.finish(actor.id);
+            return;
+          }
+          const fx = Number(f.x);
+          const fy = Number(f.y);
+          const d = Math.hypot(fx - pos.x, fy - pos.y);
+          if (d > workRadius) {
+            world.moveToward(actor, fx, fy, moveSpeed * dt);
+            return;
+          }
+          const left = world.takeOne(f.id);
+          if (left < 0) {
+            cd.finish(actor.id);
+            return;
+          }
+          stock.add(stockKey, 1);
+          if (left === 0) cd.finish(actor.id);
+        }
+        cd.register({
+          id: "gather_berry",
+          label: "\u91C7\u91CE\u679C",
+          series: "gather",
+          weight: 10,
+          duration: 8,
+          condition: (actor) => {
+            const pos = posOf(actor);
+            return world.nearestFeature("berry", pos.x, pos.y, magnetRadius) !== null;
+          },
+          action: (actor, _kk, dt) => work(actor, "berry", STOCK_FOOD, dt)
+        });
+        cd.register({
+          id: "chop_tree",
+          label: "\u780D\u6811",
+          series: "wood",
+          weight: 9,
+          duration: 6,
+          condition: (actor) => {
+            const pos = posOf(actor);
+            return world.nearestFeature("tree", pos.x, pos.y, magnetRadius) !== null;
+          },
+          action: (actor, _kk, dt) => work(actor, "tree", STOCK_WOOD, dt)
+        });
+      }
+    };
+  }
+  return __toCommonJS(tmp_entry_exports);
 })();
 </script>
 <script>
@@ -1398,7 +1617,17 @@ var V4 = (() => {
 
   function specs() {
     return shardIds.map(function (id) {
-      return { id: id, modules: [V4.createCardDrawModule(), V4.createPawnModule(), V4.createNeedsModule(cfg.needs || {})] };
+      return {
+        id: id,
+        modules: [
+          V4.createCardDrawModule(),
+          V4.createPawnModule(),
+          V4.createStockpileModule(cfg.stockpile || {}),
+          V4.createWorldModule(cfg.world || {}),
+          V4.createNeedsModule(cfg.needs || {}),
+          V4.createGatheringModule(cfg.gathering || {}),
+        ],
+      };
     });
   }
 
@@ -1497,16 +1726,25 @@ var V4 = (() => {
       html += '<section class="shard">' +
         '<div class="shard-head"><h2>分区 ' + sid + '</h2>' +
         '<span class="chip">存粮 ' + Math.round(nd.food()) + ' 份</span>' +
+        '<span class="chip">木材 ' + Math.round(V4.getStockpile(k).count('wood')) + ' 份</span>' +
         '<span class="chip">分区校验码 ' + shortHash(hashes.shards[sid]) + '</span></div>' +
         '<div class="controls">' +
         '<button type="button" data-act="spawn" data-shard="' + sid + '">＋ 生成一只鼠</button>' +
         '<button type="button" data-act="food" data-shard="' + sid + '">＋ 撒 5 份存粮</button>' +
         '</div>';
+      var feats = V4.getWorld(k).features();
+      if (feats.length) {
+        html += '<div class="empty">资源点：' + feats.map(function (f) {
+          var lbl = f.type === 'berry' ? '浆果丛' : '树';
+          return lbl + '(' + f.x + ',' + f.y + ') 剩 ' + f.amount + ' 份';
+        }).join(' · ') + '</div>';
+      }
       if (pawns.length === 0) {
         html += '<div class="empty">这个分区还没有鼠，点上面的按钮放一只。</div>';
       }
       pawns.forEach(function (p) {
         var n = p.needs || {};
+        var pos = p.pos || { x: 0, y: 0 };
         var a = cd.actor(p.id);
         var cardTxt = '刚干完，下回合再抽';
         if (a && a.cardId) {
@@ -1516,6 +1754,7 @@ var V4 = (() => {
         }
         html += '<div class="pawn">' +
           '<div class="pawn-head"><b>' + escapeHtml(p.name || '鼠') + '</b><span class="pid">#' + p.id + '</span>' +
+          '<span class="pid">@(' + pos.x.toFixed(1) + ',' + pos.y.toFixed(1) + ')</span>' +
           '<span class="card">' + escapeHtml(cardTxt) + '</span></div>' +
           needRow('food', '饱食', n.food || 0) +
           needRow('rest', '精力', n.rest || 0) +

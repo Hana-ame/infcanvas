@@ -15,7 +15,7 @@
  *
  * 契约映射（旧 → v4）：
  *  - 旧 `p.needs.{food,rest,mood,san}` → 实体字段 `needs: NeedsValues`（随实体走 → handoff 自动带走）
- *  - 旧 `ctx.stockpile.food` → 本模块 slice `needs` 的 `{ food }`（随 snapshot 走；api.addFood / food 读写）
+ *  - 旧 `ctx.stockpile.food` → 共享库存模块 `stockpile`（src/gameplays/stockpile；api.addFood / food 转发过去）
  *  - 旧 `registerHook('cardWeight', …)` → `getCardDraw(k).addWeightHook(…)`（4 条逐条照搬）
  *  - 旧 `registerCard(...)` → `getCardDraw(k).register(...)`
  *  - 旧 `ctx.finishCard(p)` → card-draw 新增的 `finish(actorId)`（结束当前卡，下一 tick 重抽）
@@ -26,6 +26,7 @@
 import type { EntityTaskFn, GameplayModule, Kernel, SystemDef } from '../../engine';
 import { getCardDraw } from '../card-draw';
 import { getPawn } from '../pawn';
+import { STOCK_FOOD, getStockpile } from '../stockpile';
 
 export const NEEDS_MODULE_ID = 'needs';
 
@@ -48,8 +49,6 @@ export interface NeedsOptions {
   sleepRestWild?: number;
   /** 新鼠的初始需求（旧 sim.ts:141 = { food: 90, rest: 90, mood: 70, san: 90 }） */
   initialNeeds?: Partial<NeedsValues>;
-  /** 聚落初始食物库存 */
-  initialFood?: number;
 }
 
 /** 模块对外 API（k.api<NeedsApi>('needs') 取） */
@@ -57,12 +56,9 @@ export interface NeedsApi {
   needsOf(eid: number): NeedsValues | undefined;
   /** 测试 / 调试用：直接改需求（自动 clamp 到 0..100） */
   setNeeds(eid: number, patch: Partial<NeedsValues>): boolean;
+  /** 往共享库存加粮 / 查现有口粮（转发到 stockpile 模块；初始库存用 stockpile 模块的 initial 选项） */
   addFood(n: number): void;
   food(): number;
-}
-
-interface NeedsSlice {
-  food: number;
 }
 
 const DEFAULTS = {
@@ -116,14 +112,15 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
 
   return {
     id: NEEDS_MODULE_ID,
-    // pawn = 棋子生命周期基座（生成 / 销毁 / enroll 都归它）；本模块只挂 addSpawnHook 给新棋子补默认四维
-    requires: ['card-draw', 'pawn'],
+    // pawn = 棋子生命周期基座；stockpile = 共享库存（食物在库存里，吃什么 / 采什么共用一本账）
+    requires: ['card-draw', 'pawn', 'stockpile'],
     parallelTasks: { 'needs.decay': needsDecayTask },
 
     setup(k: Kernel) {
       const cd = getCardDraw(k);
       const pawn = getPawn(k);
-      const stock = k.slice<NeedsSlice>(NEEDS_MODULE_ID, () => ({ food: opts.initialFood ?? 0 }));
+      const stock = getStockpile(k);
+      const stockFood = (): number => stock.count(STOCK_FOOD);
 
       // 新棋子默认带一份需求四维；spawnPawn 传进来的 needs（部分字段）覆盖默认值（旧 spawnPawn 的语义）
       pawn.addSpawnHook((actor) => {
@@ -199,16 +196,15 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
         duration: 4,
         condition: (actor) => {
           const n = actor.needs as NeedsValues | undefined;
-          return !!n && n.food < 95 && stock.food > 0;
+          return !!n && n.food < 95 && stockFood() > 0;
         },
         action(actor) {
           const n = actor.needs as NeedsValues | undefined;
           if (!n) return;
-          if (stock.food <= 0) {
+          if (!stock.take(STOCK_FOOD, 1)) {
             cd.finish(actor.id);
             return;
           }
-          stock.food -= 1;
           n.food = clamp100(n.food + eatFoodGain);
           n.mood = clamp100(n.mood + eatMoodGain);
           cd.finish(actor.id);
@@ -234,12 +230,7 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
         },
       });
 
-      // ---- 命令：addFood（给服务器 / Sequencer 的 TickCommand 用：target 某 shard）。
-      //      生成棋子/销毁棋子的命令（spawnPawn）归 pawn 基座模块，不在这里 ----
-      k.onCommand('addFood', (_kk, args) => {
-        const n = Number(args.n);
-        if (Number.isFinite(n)) stock.food += n;
-      });
+      // ---- 命令：addFood 归 stockpile 模块；生成 / 销毁棋子命令（spawnPawn）归 pawn 基座模块 ----
 
       // ---- API ----
       const api: NeedsApi = {
@@ -254,9 +245,9 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
           return true;
         },
         addFood(n: number) {
-          stock.food += n;
+          stock.add(STOCK_FOOD, n);
         },
-        food: () => stock.food,
+        food: () => stockFood(),
       };
       k.provide(NEEDS_MODULE_ID, api);
     },

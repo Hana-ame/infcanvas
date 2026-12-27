@@ -1,11 +1,13 @@
 /**
- * scripts/demo-playable-server.ts —— 本地单权威「可玩」服务器（真 WebSocket + 静态页 + needs 玩法）。
+ * scripts/demo-playable-server.ts —— 本地单权威「可玩」服务器（真 WebSocket + 静态页 + needs/world/gathering 玩法）。
  *
  * 结构（跑在本机一个 Node 进程里 → 单权威）：
  *   - 权威服务器：Sequencer（WebSocket，src/server/sequencer.ts），后端用 workerShards：
  *     分区 A / B 各跑在自己的 worker 线程里（每分区一个 Kernel；shard-core 用 tickAsync 驱动 → needs 的
- *     parallelForEach 衰减系统能跑）。服务器只定序 / 路由 / 广播，命令白名单 spawnPawn / addFood。
- *   - 静态页：一个小 HTTP 服务 serve scripts/demo-playable-page.html（把 ws 地址 + 需求参数注入页面）。
+ *     parallelForEach 衰减系统能跑）。
+ *     每分区挂六件套：card-draw + pawn + stockpile + world + needs + gathering（worker-entry.ts 同构）。
+ *     开局每个分区撒几丛浆果/几棵树（world.initialFeatures）→ 鼠会自己走过去采果、砍树、吃东西。白名单 spawnPawn / addFood。
+ *   - 静态页：一个小 HTTP 服务 serve scripts/demo-playable-page.html（把 ws 地址 + 各模块参数注入页面）。
  *   - 浏览器页面用原生 WebSocket 连上：收全量快照 → Cluster.fromSnapshot 起本地副本 → 每帧重放命令 + tickAsync(dt)
  *     → compareHashes 与服务器对账（和 SequencerClient 同一套逻辑，只是跑在浏览器里）。
  *
@@ -15,24 +17,40 @@
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { NeedsOptions } from '../src/gameplays/needs';
+import type { PlayConfig } from '../src/gameplays/needs/worker-entry';
 import { Sequencer } from '../src/server/sequencer';
 
 const SHARDS = ['A', 'B'] as const;
 const SEED = 42;
 const DT = 1;
 
-/** 演示用的加速参数（默认衰减是 0.15/s 太慢看不出变化）：饱食/精力各 0.9/s、心情 0.3/s、精神 0.18/s */
-const PLAY_OPTS: NeedsOptions = {
-  foodDecay: 0.9,
-  restDecay: 0.9,
-  moodDecay: 0.3,
-  sanDecay: 0.18,
-  eatFoodGain: 40,
-  eatMoodGain: 2,
-  sleepRestWild: 3,
-  initialNeeds: { food: 55, rest: 55, mood: 60, san: 70 },
-  initialFood: 8,
+/**
+ * 演示用的加速参数：
+ *  - needs：默认衰减 0.15/s 太慢看不出变化 → 饱食/精力各 0.9/s、心情 0.3/s、精神 0.18/s；初始 55/55/60/70
+ *  - stockpile：开局 8 份存粮
+ *  - world：原点附近撒 2 丛浆果 + 2 棵树（都在 gathering 磁铁半径 10 内）
+ */
+const PLAY_CONFIG: PlayConfig = {
+  needs: {
+    foodDecay: 0.9,
+    restDecay: 0.9,
+    moodDecay: 0.3,
+    sanDecay: 0.18,
+    eatFoodGain: 40,
+    eatMoodGain: 2,
+    sleepRestWild: 3,
+    initialNeeds: { food: 55, rest: 55, mood: 60, san: 70 },
+  },
+  stockpile: { initial: { food: 8 } },
+  world: {
+    initialFeatures: [
+      { type: 'berry', x: 4, y: 0, amount: 4 },
+      { type: 'berry', x: -5, y: 2, amount: 3 },
+      { type: 'tree', x: 3, y: 4, amount: 5 },
+      { type: 'tree', x: -3, y: -5, amount: 5 },
+    ],
+  },
+  gathering: {},
 };
 
 function arg(name: string, fallback: number): number {
@@ -57,7 +75,7 @@ async function main(): Promise<void> {
     autoTick: true,
     port: wsPort,
     allowCommands: ['spawnPawn', 'addFood'],
-    workerShards: SHARDS.map((id) => ({ id, modulesEntry, modulesConfig: { needs: PLAY_OPTS } })),
+    workerShards: SHARDS.map((id) => ({ id, modulesEntry, modulesConfig: PLAY_CONFIG })),
   });
 
   const pagePath = fileURLToPath(new URL('./demo-playable-page.html', import.meta.url));
@@ -70,7 +88,7 @@ async function main(): Promise<void> {
       seed: SEED,
       dt: DT,
       shardIds: [...SHARDS],
-      needs: PLAY_OPTS,
+      ...PLAY_CONFIG,
     };
     const body = html.replace('/*__PLAY_CONFIG__*/null', JSON.stringify(cfg));
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });

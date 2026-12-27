@@ -28,10 +28,10 @@ function walk(dir: string): string[] {
 describe('边界：src/gameplays/** 只 import 引擎或同层玩法', () => {
   const files = walk(GAMEPLAYS);
 
-  it('扫描非空跑：至少扫到 card-draw / pawn / needs 三个玩法目录', () => {
-    expect(files.length).toBeGreaterThanOrEqual(4);
+  it('扫描非空跑：至少扫到 card-draw / pawn / stockpile / world / needs / gathering 六个玩法目录', () => {
+    expect(files.length).toBeGreaterThanOrEqual(7);
     const dirs = new Set(files.map((f) => f.slice(GAMEPLAYS.length + 1).split(/[\\/]/)[0]));
-    expect([...dirs]).toEqual(expect.arrayContaining(['card-draw', 'needs', 'pawn']));
+    expect([...dirs]).toEqual(expect.arrayContaining(['card-draw', 'pawn', 'stockpile', 'world', 'needs', 'gathering']));
   });
 
   it('每个玩法文件的相对 import 都落在 engine/ 或 gameplays/ 内（不摸旧 sim / mods / server / client / shared）', () => {
