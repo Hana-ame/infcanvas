@@ -55,6 +55,8 @@ export interface SequencerAuthority {
   /** 可选：重置单个 shard（Cluster / ShardedCluster 都提供）；成功后 Sequencer 向在线副本重推快照 */
   resetShard?(id: string, opts?: { seed?: number; state?: KernelState }): unknown | Promise<unknown>;
   appliedCommands(): readonly TickCommand[];
+  /** 可选：压缩命令日志，移除 tick < currentTick - keepLastTicks 的旧命令；返回移除条数与 baseTick（Cluster / ShardedCluster 均提供） */
+  compactCommandLog?(keepLastTicks: number): { removed: number; baseTick: number };
   terminate?(): Promise<void>;
 }
 
@@ -92,6 +94,17 @@ export interface SequencerOptions {
   maxClientBufferedBytes?: number;
   /** 单连接排队中（未处理完）的命令上限，超限直接回 ack 过载，缺省 64 */
   maxPendingCmdsPerClient?: number;
+  /**
+   * 命令日志保留策略：配置后每 step 自动压缩，只保留最近 N 个 tick 的命令（0 = 只保留当前 tick 尚未压缩的 tail）。
+   * 缺省不自动压缩（commandLog 保留完整历史）；快照仍带完整 state，压缩只减小内存与重连快照体积。
+   */
+  commandLogKeepTicks?: number;
+}
+
+/** 带 Sequencer 游标的快照：压缩 commandLog 后仍能靠 nextSeq 保持用户命令序号单调，不依赖已截断日志反推 */
+export interface SequencerSnapshot extends ClusterSnapshot {
+  /** 下一个待分配的用户命令 seq（可选；缺省按 commandLog 最大 seq + 1 推算） */
+  nextSeq?: number;
 }
 
 /** 一个 tick 的广播帧：tick = 刚应用的 tick（= 其中命令的 tick 字段）；hashes.tick = 应用后的 cluster tick（tick+1） */
@@ -108,7 +121,7 @@ type ClientMsg =
   | { t: 'ping' };
 
 type ServerMsg =
-  | { t: 'snapshot'; dt: number; snapshot: ClusterSnapshot; hashes: ClusterHashes }
+  | { t: 'snapshot'; dt: number; snapshot: SequencerSnapshot; hashes: ClusterHashes }
   | ({ t: 'frame' } & SequencerFrame)
   | { t: 'ack'; id: number; ok: true; tick: number; seq: number }
   | { t: 'ack'; id: number; ok: false; error: string };
@@ -128,6 +141,8 @@ export class Sequencer {
   private readonly authToken: string | null;
   private readonly maxClientBufferedBytes: number;
   private readonly maxPendingCmdsPerClient: number;
+  /** 自动压缩 commandLog 的保留 tick 数；null = 不自动压缩（保留完整历史） */
+  private readonly commandLogKeepTicks: number | null;
   /** 每连接已入队尚未处理完的命令数（防单连接高频突发饿死 tick） */
   private readonly pendingCmds = new WeakMap<WebSocket, number>();
   private nextSeq = 1;
@@ -150,6 +165,7 @@ export class Sequencer {
     this.authToken = opts.authToken && opts.authToken.length > 0 ? opts.authToken : null;
     this.maxClientBufferedBytes = Math.max(1, opts.maxClientBufferedBytes ?? 4 * 1024 * 1024);
     this.maxPendingCmdsPerClient = Math.max(1, opts.maxPendingCmdsPerClient ?? 64);
+    this.commandLogKeepTicks = opts.commandLogKeepTicks ?? null;
     this.http = createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('infcanvas sequencer: websocket only\n');
@@ -169,6 +185,12 @@ export class Sequencer {
     const modes = [opts.shards, opts.workerShards, opts.remoteShards].filter((x) => x !== undefined).length;
     if (modes !== 1) {
       throw new Error('Sequencer.start 需要且只能给 shards（进程内）/ workerShards（线程）/ remoteShards（独立进程）之一');
+    }
+    if (
+      opts.commandLogKeepTicks !== undefined &&
+      (!Number.isInteger(opts.commandLogKeepTicks) || opts.commandLogKeepTicks < 0)
+    ) {
+      throw new Error(`commandLogKeepTicks 必须是非负整数：${String(opts.commandLogKeepTicks)}`);
     }
     const host = opts.host ?? '127.0.0.1';
     const loop = isLoopbackHost(host);
@@ -255,6 +277,36 @@ export class Sequencer {
     return run;
   }
 
+  /** 当前权威状态快照（串行队列里取，保证不与 tick 并发撕裂）+ Sequencer 的 nextSeq 游标（压缩日志后恢复仍单调） */
+  private async captureSnapshot(): Promise<SequencerSnapshot> {
+    return { ...(await this.authority.snapshot()), nextSeq: this.nextSeq };
+  }
+
+  /** 取一份当前检查点快照（含完整 state/pending/commandLog 与 nextSeq），可直接交给 restore() 续跑 */
+  snapshot(): Promise<SequencerSnapshot> {
+    return this.enqueue(() => this.captureSnapshot());
+  }
+
+  /**
+   * 手动压缩 commandLog（走串行队列）：只保留最近 keepLastTicks 个 tick 的命令（缺省用构造时的 commandLogKeepTicks）。
+   * 截断后同步回退 broadcastCursor（避免下一帧重复广播或漏广播）；baseTick 进快照，恢复后 nextHandoffSeq/nextSeq 单调不降。
+   */
+  compactCommandLog(
+    keepLastTicks?: number,
+  ): Promise<{ removed: number; baseTick: number; remaining: number }> {
+    return this.enqueue(() => {
+      const compact = this.authority.compactCommandLog;
+      if (!compact) throw new Error('当前权威后端不支持压缩命令日志');
+      const keep = keepLastTicks ?? this.commandLogKeepTicks;
+      if (keep === null || keep === undefined) {
+        throw new Error('未指定 keepLastTicks，且启动时未配置 commandLogKeepTicks');
+      }
+      const res = compact.call(this.authority, keep);
+      this.broadcastCursor = Math.max(0, this.broadcastCursor - res.removed);
+      return { ...res, remaining: this.authority.appliedCommands().length };
+    });
+  }
+
   /** 应用一个 tick 并广播帧（autoTick=false 的测试 / 外部调度器用；分布式后端异步，需 await） */
   step(): Promise<SequencerFrame> {
     return this.enqueue(async () => {
@@ -279,6 +331,11 @@ export class Sequencer {
       const msg: ServerMsg = { t: 'frame', ...frame };
       const raw = JSON.stringify(msg);
       for (const ws of this.clients) this.sendToClient(ws, raw);
+      // 广播完本 tick 的 commands 后再压缩旧日志：本帧 commands 已 clone，不受截断影响
+      if (this.commandLogKeepTicks !== null && this.authority.compactCommandLog) {
+        const res = this.authority.compactCommandLog(this.commandLogKeepTicks);
+        this.broadcastCursor = Math.max(0, this.broadcastCursor - res.removed);
+      }
       return frame;
     });
   }
@@ -301,7 +358,7 @@ export class Sequencer {
    *  - 重置上行命令 seq（从恢复日志里最大 seq + 1 起，避免与恢复后同 tick 已有命令撞号）；
    *  - 向所有在线客户端重推全量快照，让它们重建本地副本后继续追帧。
    */
-  restore(snap: ClusterSnapshot): Promise<void> {
+  restore(snap: SequencerSnapshot): Promise<void> {
     return this.enqueue(async () => {
       if (!this.authority.restore) throw new Error('当前权威后端不支持 restore');
       await this.authority.restore(snap);
@@ -309,13 +366,15 @@ export class Sequencer {
       this.broadcastCursor = log.length;
       let maxSeq = 0;
       for (const c of log) if (Number.isInteger(c.seq) && c.seq > maxSeq) maxSeq = c.seq;
-      this.nextSeq = maxSeq + 1;
+      // 有 Sequencer 快照游标（压缩日志后的检查点）就沿用它保持单调；旧快照无游标则维持按日志最大 seq 回退的语义
+      const savedNext = Number.isInteger(snap.nextSeq) && (snap.nextSeq as number) > 0 ? (snap.nextSeq as number) : 1;
+      this.nextSeq = Math.max(maxSeq + 1, savedNext);
       this.lastFrame.current = null;
       this._lastError = null;
       const msg: ServerMsg = {
         t: 'snapshot',
         dt: this.dt,
-        snapshot: clone(snap),
+        snapshot: { ...clone(snap), nextSeq: this.nextSeq },
         hashes: this.authority.hashes(),
       };
       const raw = JSON.stringify(msg);
@@ -334,7 +393,7 @@ export class Sequencer {
       const msg: ServerMsg = {
         t: 'snapshot',
         dt: this.dt,
-        snapshot: clone(await this.authority.snapshot()),
+        snapshot: clone(await this.captureSnapshot()),
         hashes: this.authority.hashes(),
       };
       const raw = JSON.stringify(msg);
@@ -419,7 +478,7 @@ export class Sequencer {
         const msg: ServerMsg = {
           t: 'snapshot',
           dt: this.dt,
-          snapshot: await this.authority.snapshot(),
+          snapshot: await this.captureSnapshot(),
           hashes: this.authority.hashes(),
         };
         if (ws.readyState === WebSocket.OPEN) {

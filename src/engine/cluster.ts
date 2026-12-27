@@ -48,7 +48,7 @@ export interface ClusterOptions {
 export const HANDOFF_COMMAND = '$handoff';
 
 /** 保留命令使用的内部 seq 起点（保证同 tick 内排在用户命令之前；按调用顺序递增） */
-const HANDOFF_SEQ_BASE = -1_000_000_000;
+export const HANDOFF_SEQ_BASE = -1_000_000_000;
 
 /** 命令日志条目：tick 定序 + seq 全序 = 可重放 / 可联机广播 / 可审计的唯一输入 */
 export interface TickCommand {
@@ -68,6 +68,10 @@ export interface ClusterSnapshot {
   shards: Record<string, KernelState>;
   pending: Record<string, InMessage[]>;
   commandLog: TickCommand[];
+  /** 命令日志已压缩：commandLog 只保留 tick >= baseTick 的命令；缺省 0 = 未压缩（完整历史） */
+  baseTick?: number;
+  /** 下一 handoff 保留序号（commandLog 被截断后仍能保持单调；缺省按 commandLog 推算） */
+  nextHandoffSeq?: number;
 }
 
 /** 对账指纹：tick + 各 shard 的 stateHash + 在途 pending 的哈希（可发网络上比较，不必传全量 state） */
@@ -139,6 +143,8 @@ export class Cluster {
   private _tick = 0;
   private _droppedStale = 0;
   private nextHandoffSeq = HANDOFF_SEQ_BASE;
+  /** commandLog 已压缩掉的 tick 下界：日志只保留 tick >= baseTick 的命令（0 = 未压缩） */
+  private baseTick = 0;
 
   private constructor(opts: ClusterOptions) {
     this.seed = opts.seed >>> 0;
@@ -170,7 +176,9 @@ export class Cluster {
       c.pending.set(id, clone(snap.pending[id] ?? []));
     }
     c._tick = snap.tick;
+    c.baseTick = snap.baseTick ?? 0;
     c.commandLog.push(...clone(snap.commandLog));
+    c.nextHandoffSeq = Math.max(HANDOFF_SEQ_BASE, snap.nextHandoffSeq ?? HANDOFF_SEQ_BASE);
     for (const cmd of c.commandLog) {
       if (cmd.type === HANDOFF_COMMAND) c.nextHandoffSeq = Math.max(c.nextHandoffSeq, cmd.seq + 1);
     }
@@ -197,7 +205,8 @@ export class Cluster {
     this.commandLog.push(...clone(snap.commandLog));
     this.queue.length = 0;
     this._tick = snap.tick;
-    this.nextHandoffSeq = HANDOFF_SEQ_BASE;
+    this.baseTick = snap.baseTick ?? 0;
+    this.nextHandoffSeq = Math.max(HANDOFF_SEQ_BASE, snap.nextHandoffSeq ?? HANDOFF_SEQ_BASE);
     for (const cmd of this.commandLog) {
       if (cmd.type === HANDOFF_COMMAND) this.nextHandoffSeq = Math.max(this.nextHandoffSeq, cmd.seq + 1);
     }
@@ -208,9 +217,26 @@ export class Cluster {
     return this._tick;
   }
 
-  /** 已应用命令日志（只读视图；append-only，= 权威输入的完整历史，可拿去另起一个 Cluster 重放） */
+  /** 已应用命令日志（只读视图；默认 append-only 完整历史，可拿去另起一个 Cluster 重放；调用 compactCommandLog 后只保留最近若干 tick） */
   appliedCommands(): readonly TickCommand[] {
     return this.commandLog;
+  }
+
+  /**
+   * 压缩命令日志：只保留 tick >= currentTick - keepLastTicks 的命令（keepLastTicks=0 只留当前 tick 尚未应用/未广播的 tail）。
+   * 快照已包含各 shard 完整状态，旧命令不再需要随快照携带；返回移除条数与新的 baseTick。
+   * 被截断的历史不能靠 commandLog 从 seed 重放，只能从快照续跑（snapshot.baseTick 标明日志起点）。
+   */
+  compactCommandLog(keepLastTicks: number): { removed: number; baseTick: number } {
+    if (!Number.isInteger(keepLastTicks) || keepLastTicks < 0) {
+      throw new Error(`keepLastTicks 必须是非负整数：${String(keepLastTicks)}`);
+    }
+    const cutoff = Math.max(0, this._tick - keepLastTicks);
+    let removed = 0;
+    while (removed < this.commandLog.length && this.commandLog[removed].tick < cutoff) removed++;
+    if (removed > 0) this.commandLog.splice(0, removed);
+    if (cutoff > this.baseTick) this.baseTick = cutoff;
+    return { removed, baseTick: this.baseTick };
   }
 
   /** 被 epoch 围栏丢弃的过期消息条数（resetShard 作废的 + 投递时世代不匹配的） */
@@ -356,7 +382,15 @@ export class Cluster {
       shards[id] = this.kernels.get(id)!.snapshot();
       pending[id] = clone(this.pending.get(id)!);
     }
-    return { seed: this.seed, tick: this._tick, shards, pending, commandLog: clone(this.commandLog) };
+    return {
+      seed: this.seed,
+      tick: this._tick,
+      shards,
+      pending,
+      commandLog: clone(this.commandLog),
+      baseTick: this.baseTick,
+      nextHandoffSeq: this.nextHandoffSeq,
+    };
   }
 
   // ================= 管线分段（tick / tickAsync 共用） =================

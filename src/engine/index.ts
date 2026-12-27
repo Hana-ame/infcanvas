@@ -27,7 +27,7 @@ export type {
 } from './parallel';
 export { createKernelState, ID_STRIDE } from './state';
 export type { Entity, KernelState, LogEvent, InMessage, OutMessage } from './state';
-export { Cluster, HANDOFF_COMMAND, deriveShardSeed, compareHashes } from './cluster';
+export { Cluster, HANDOFF_COMMAND, HANDOFF_SEQ_BASE, deriveShardSeed, compareHashes } from './cluster';
 export type {
   ShardSpec,
   ClusterOptions,

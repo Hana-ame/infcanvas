@@ -633,3 +633,22 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 **仍未处理（剩余项）**：`commandLog` 压缩 / 定期 checkpoint；可观测性 `stats()`；TLS/mTLS。
 
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **83 files / 781 passed**（纯引擎分支）。
+
+### 6.23 commandLog 压缩 / 定期 checkpoint（2026-12-27 追加，Gemini 剩余 P1 项）
+
+**问题**：Sequencer / Cluster / ShardedCluster 的 `commandLog` 原先 append-only，长会话线性膨胀；每次重连快照都带整份历史命令，内存与网络都随运行时长无限增长。快照本身已含各 shard 完整 `KernelState`，旧命令对续跑并非必需。
+
+**实现**：
+- `ClusterSnapshot` 新增可选字段 `baseTick`（`commandLog` 只保留 `tick >= baseTick`，缺省 0 未压缩）与 `nextHandoffSeq`（日志截断后 handoff 保留 seq 仍单调，不因重扫日志回退）。
+- `Cluster` 与 `ShardedCluster`（WorkerCluster / RemoteCluster 共用）新增 `compactCommandLog(keepLastTicks)`：只保留 `tick >= currentTick - keepLastTicks` 的命令（`keepLastTicks=0` 仅留当前 tick 的 tail，例如尚未广播的 handoff），返回 `{ removed, baseTick }`；`stateHash`/`hashes` 不含日志，压缩前后指纹不变；`fromSnapshot` / `restore` 读回 `baseTick` / `nextHandoffSeq`，截断后继续 handoff 序号接续。
+- `SequencerOptions.commandLogKeepTicks`（非负整数，缺省不启用）：每个 `step()` 广播完本帧 commands 后自动压缩；`Sequencer.compactCommandLog(keepLastTicks?)` 支持手动压缩；截断后同步 `broadcastCursor -= removed`，下一帧不重发旧命令、不漏发新命令。
+- `Sequencer.snapshot()` 返回带 `nextSeq` 的 `SequencerSnapshot`（在线快照消息也携带）；`Sequencer.restore(snap)` 优先用快照 `nextSeq` 保持命令 seq 单调（即使日志已被压空），旧快照无 `nextSeq` 时仍维持原有「按日志最大 seq + 1 回退」语义。
+- 导出 `HANDOFF_SEQ_BASE` 供 Cluster 与 ShardedCluster 共用，避免两处魔数漂移。
+
+**注意**：压缩前 `appliedCommands()` 是从 seed 起可重放的完整历史；压缩后只能从快照续跑（`snapshot.baseTick` 标明日志起点），快照内 state/pending 仍完整。默认不自动压缩，保持既有完整历史语义；需要长会话控内存时配 `commandLogKeepTicks`。
+
+**新增补测**：`engine-commandlog-compact.test.ts` 4 例（Cluster 截断/baseTick/hash 不变/handoff 序号与快照往返；WorkerCluster 与 Cluster 压缩后快照逐字段一致、restore 后 handoff 序号一致；Sequencer 自动压缩 keep=0 下广播游标、迟到客户端对账、checkpoint restore 保 nextSeq；手动压缩与非法参数报错）。
+
+**剩余（Gemini 建议项）**：可观测性 `stats()`；TLS/mTLS。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **84 files / 785 passed**（纯引擎分支）。

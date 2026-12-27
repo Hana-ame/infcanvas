@@ -12,6 +12,7 @@
  */
 import {
   HANDOFF_COMMAND,
+  HANDOFF_SEQ_BASE,
   HANDOFF_KIND,
   hashValue,
   type ClusterHashes,
@@ -57,7 +58,9 @@ export abstract class ShardedCluster {
   private _tick = 0;
   /** 状态代际：tick / handoff / restore 都递增，用于让并发期间的 snapshot 作废 */
   private stateEpoch = 0;
-  private nextHandoffSeq = -1_000_000_000;
+  private nextHandoffSeq = HANDOFF_SEQ_BASE;
+  /** commandLog 已压缩掉的 tick 下界（0 = 未压缩） */
+  private baseTick = 0;
   /** tick 步进失败后的隔离错误：非 null 时拒绝 tick/submit/handoff，直到 restore(snapshot) 恢复 */
   private _fault: Error | null = null;
 
@@ -115,9 +118,26 @@ export abstract class ShardedCluster {
     return this._tick;
   }
 
-  /** 已应用命令日志（只读视图；append-only，= 权威输入的完整历史，可拿去另起一个 Cluster 重放） */
+  /** 已应用命令日志（只读视图；默认 append-only 完整历史；调用 compactCommandLog 后只保留最近若干 tick） */
   appliedCommands(): readonly TickCommand[] {
     return this.commandLog;
+  }
+
+  /**
+   * 压缩命令日志（与 Cluster.compactCommandLog 同语义）：只保留 tick >= currentTick - keepLastTicks 的命令。
+   * 返回移除条数与新的 baseTick；快照中的 baseTick / nextHandoffSeq 保证截断后可恢复且序号单调。
+   */
+  compactCommandLog(keepLastTicks: number): { removed: number; baseTick: number } {
+    this.assertHealthy();
+    if (!Number.isInteger(keepLastTicks) || keepLastTicks < 0) {
+      throw new Error(`keepLastTicks 必须是非负整数：${String(keepLastTicks)}`);
+    }
+    const cutoff = Math.max(0, this._tick - keepLastTicks);
+    let removed = 0;
+    while (removed < this.commandLog.length && this.commandLog[removed].tick < cutoff) removed++;
+    if (removed > 0) this.commandLog.splice(0, removed);
+    if (cutoff > this.baseTick) this.baseTick = cutoff;
+    return { removed, baseTick: this.baseTick };
   }
 
   submit(cmd: TickCommand): void {
@@ -343,7 +363,8 @@ export abstract class ShardedCluster {
     this.commandLog.push(...clone(snap.commandLog));
     this.queue.length = 0;
     this._tick = snap.tick;
-    this.nextHandoffSeq = -1_000_000_000;
+    this.baseTick = snap.baseTick ?? 0;
+    this.nextHandoffSeq = Math.max(HANDOFF_SEQ_BASE, snap.nextHandoffSeq ?? HANDOFF_SEQ_BASE);
     for (const cmd of this.commandLog) {
       if (cmd.type === HANDOFF_COMMAND) this.nextHandoffSeq = Math.max(this.nextHandoffSeq, cmd.seq + 1);
     }
@@ -410,7 +431,15 @@ export abstract class ShardedCluster {
         `快照期间集群状态已变化（tick ${startTick} → ${this._tick}，epoch ${startEpoch} → ${this.stateEpoch}），快照作废`,
       );
     }
-    return { seed: this.seed, tick: this._tick, shards, pending, commandLog: clone(this.commandLog) };
+    return {
+      seed: this.seed,
+      tick: this._tick,
+      shards,
+      pending,
+      commandLog: clone(this.commandLog),
+      baseTick: this.baseTick,
+      nextHandoffSeq: this.nextHandoffSeq,
+    };
   }
 
   async terminate(): Promise<void> {
