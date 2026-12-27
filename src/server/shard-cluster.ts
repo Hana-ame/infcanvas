@@ -243,13 +243,24 @@ export abstract class ShardedCluster {
    * commandLog / 指纹缓存。恢复成功后集群回到快照那一刻的完整状态，可继续 tick。
    */
   async restore(snap: ClusterSnapshot): Promise<void> {
-    if (snap.seed !== this.seed) throw new Error(`快照 seed 不匹配：${snap.seed} ≠ ${this.seed}`);
-    const hashes: Record<string, string> = {};
+    if ((snap.seed >>> 0) !== this.seed) throw new Error(`快照 seed 不匹配：${snap.seed} ≠ ${this.seed}`);
+    // 先整体校验快照完整性：缺片时一个 loadState 都不发（健康集群不被半截恢复破坏）
     for (const id of this.shardIds) {
-      const state = snap.shards[id];
-      if (!state) throw new Error(`快照缺少 shard ${id} 的状态`);
-      const r = await this.call<{ hash: string }>(id, 'loadState', { state: clone(state) });
-      hashes[id] = r.hash;
+      if (!snap.shards[id]) throw new Error(`快照缺少 shard ${id} 的状态`);
+    }
+    const hashes: Record<string, string> = {};
+    // 一旦开始向 shard 下发 loadState，任何半途失败都可能让部分 shard 已切到快照态、部分停在旧态：
+    // 必须置 _fault 隔离，等待再次用完整快照恢复（或上层 Sequencer.restore 重试/上报）
+    try {
+      for (const id of this.shardIds) {
+        const state = snap.shards[id];
+        const r = await this.call<{ hash: string }>(id, 'loadState', { state: clone(state) });
+        hashes[id] = r.hash;
+      }
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      this._fault = e;
+      throw e;
     }
     for (const id of this.shardIds) {
       this.shardHashes[id] = hashes[id];
@@ -283,6 +294,7 @@ export abstract class ShardedCluster {
 
   async snapshot(): Promise<ClusterSnapshot> {
     this.assertHealthy();
+    const startTick = this._tick;
     const shards: Record<string, KernelState> = {};
     const pending: Record<string, InMessage[]> = {};
     for (const id of this.shardIds) {
@@ -291,6 +303,10 @@ export abstract class ShardedCluster {
     }
     // 取快照期间若被并发操作打成隔离态，不能把半路结果当完整快照交出去
     this.assertHealthy();
+    // 若期间有并发 tick 成功推进，各 shard 的快照可能落在不同 tick 上，快照作废
+    if (this._tick !== startTick) {
+      throw new Error(`快照期间集群已推进（tick ${startTick} → ${this._tick}），快照作废`);
+    }
     return { seed: this.seed, tick: this._tick, shards, pending, commandLog: clone(this.commandLog) };
   }
 

@@ -39,7 +39,7 @@ interface Waiter {
 }
 
 /** 连到一个 shard-server 的 TCP 客户端（rid 配对请求-响应；断连后下一次调用会自动尝试重连同一 host:port） */
-class RpcShardClient implements ShardCaller {
+export class RpcShardClient implements ShardCaller {
   private socket: Socket | null = null;
   private pendingSocket: Socket | null = null;
   private connected = false;
@@ -49,7 +49,7 @@ class RpcShardClient implements ShardCaller {
   private nextRid = 1;
   private connecting: Promise<void> | null = null;
 
-  private constructor(
+  constructor(
     private readonly host: string,
     private readonly port: number,
     private readonly timeoutMs: number,
@@ -61,7 +61,7 @@ class RpcShardClient implements ShardCaller {
     return c;
   }
 
-  private ensureSocket(): Promise<void> {
+  ensureSocket(): Promise<void> {
     if (this.closed) return Promise.reject(new Error('shard server 连接已关闭'));
     if (this.connected && this.socket && !this.socket.destroyed) return Promise.resolve();
     if (this.connecting) return this.connecting;
@@ -87,12 +87,18 @@ class RpcShardClient implements ShardCaller {
         socket.destroy();
         reject(err);
       };
+      // 建连期间被 close() 销毁（或对端在 connect 前断开）也要立刻失败，不能挂满 timeoutMs
+      socket.once('close', () => failConnect(new Error('shard server 连接已关闭')));
       socket.once('error', (err) => {
         if (!settled) failConnect(err instanceof Error ? err : new Error(String(err)));
         else if (this.socket === socket) this.dropSocket(socket, err instanceof Error ? err : new Error(String(err)));
       });
       socket.once('connect', () => {
         if (settled) return;
+        if (this.closed) {
+          failConnect(new Error('shard server 连接已关闭'));
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         this.connecting = null;
@@ -163,8 +169,14 @@ class RpcShardClient implements ShardCaller {
     return new Promise<T>((resolve, reject) => {
       const rid = this.nextRid++;
       const timer = setTimeout(() => {
-        this.waiters.delete(rid);
-        reject(new Error(`shard server RPC 超时（${this.timeoutMs}ms）：op=${op}`));
+        const err = new Error(`shard server RPC 超时（${this.timeoutMs}ms）：op=${op}`);
+        // 超时说明对端可能假死或 TCP 半开：丢弃该连接（并拒绝同连接上的其他等待者），
+        // 让下一次 call()/restore() 走 ensureSocket() 重连，而不是继续复用假死 socket
+        if (this.socket === socket) this.dropSocket(socket, err);
+        else {
+          this.waiters.delete(rid);
+          reject(err);
+        }
       }, this.timeoutMs);
       this.waiters.set(rid, { resolve: resolve as (v: unknown) => void, reject, timer });
       try {
@@ -179,9 +191,11 @@ class RpcShardClient implements ShardCaller {
 
   close(): Promise<void> {
     this.closed = true;
+    this.connecting = null;
     const pending = this.pendingSocket;
-    if (pending && !pending.destroyed) pending.destroy();
     this.pendingSocket = null;
+    // 传 Error 让 socket 触发 error → failConnect 立刻清理 attempt 的 timer 并 reject
+    if (pending && !pending.destroyed) pending.destroy(new Error('shard server 连接已关闭'));
     const sock = this.socket;
     this.socket = null;
     this.connected = false;

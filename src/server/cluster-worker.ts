@@ -36,6 +36,7 @@ class ShardWorker implements ShardCaller {
   readonly ready: Promise<void>;
   private dead: Error | null = null;
   private closing = false;
+  private readyRejectFn: ((e: Error) => void) | null = null;
 
   constructor(workerData: Record<string, unknown>) {
     this.worker = new Worker(new URL('./shard-worker.ts', import.meta.url), {
@@ -48,6 +49,7 @@ class ShardWorker implements ShardCaller {
       readyResolve = res;
       readyReject = rej;
     });
+    this.readyRejectFn = readyReject;
     this.worker.on('message', (msg: { ready?: boolean; error?: string; rid?: number; ok?: boolean; result?: unknown }) => {
       if (msg && msg.ready === true) {
         readyResolve();
@@ -68,7 +70,7 @@ class ShardWorker implements ShardCaller {
     });
     this.worker.on('error', (err) => {
       const e = err instanceof Error ? err : new Error(String(err));
-      this.dead = e;
+      if (!this.dead) this.dead = e;
       readyReject(e);
       this.rejectAll(e);
     });
@@ -77,9 +79,10 @@ class ShardWorker implements ShardCaller {
     this.worker.on('exit', (code) => {
       if (this.closing) return;
       const e = new Error(`shard worker 异常退出（code=${code}）`);
-      this.dead = e;
-      readyReject(e);
-      this.rejectAll(e);
+      // 保留 error 事件留下的更具体死因
+      if (!this.dead) this.dead = e;
+      readyReject(this.dead!);
+      this.rejectAll(this.dead!);
     });
   }
 
@@ -93,13 +96,20 @@ class ShardWorker implements ShardCaller {
     return new Promise<T>((resolve, reject) => {
       const rid = this.nextRid++;
       this.waiters.set(rid, { resolve: resolve as (v: unknown) => void, reject });
-      this.worker.postMessage({ rid, op, ...payload });
+      try {
+        this.worker.postMessage({ rid, op, ...payload });
+      } catch (err) {
+        this.waiters.delete(rid);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
   async close(): Promise<void> {
     this.closing = true;
     if (!this.dead) this.dead = new Error('shard worker 已关闭');
+    // 若 ready 还在等待（启动阶段被关闭），也要 settle，避免 create() /调用方永远挂起
+    this.readyRejectFn?.(this.dead);
     this.rejectAll(this.dead);
     await this.worker.terminate();
   }
@@ -132,12 +142,12 @@ export class WorkerCluster extends ShardedCluster {
     }
     try {
       await Promise.all([...clients.values()].map((c) => (c as ShardWorker).ready));
+      const cluster = new WorkerCluster(seed, clients);
+      await cluster.initHashes();
+      return cluster;
     } catch (err) {
       await Promise.all([...clients.values()].map((c) => c.close().catch(() => {})));
       throw err;
     }
-    const cluster = new WorkerCluster(seed, clients);
-    await cluster.initHashes();
-    return cluster;
   }
 }

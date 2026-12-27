@@ -487,3 +487,30 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **84 files / 771 passed**（含同分支 `e779549` 玩法插件解耦后的用例；本批新增 10 例）。
 
 **仍未处理（后续）**：分布式 epoch 围栏（`fromEpoch/toEpoch` 仍写死 0）、TCP/WS 鉴权与 TLS、慢客户端背压、每 tick 全量 stateHash/JSON 拷贝性能优化等。
+
+### 6.16 Gemini 第三轮复审后的 2 个新 P1 + P2 收敛（2026-12-27 追加）
+
+**背景**：Gemini（Neon / Task 模式，重新导入分支 URL）第三轮复审确认：第二轮遗留的 2 个新 P0 与 4 个 P1 核心问题全部修好；静态验证新底座与旧 `src/sim`、`src/client`、`src/server/game-server.ts` 零耦合；本轮新增 0 个 P0，但新抓 2 个 P1（都在本轮新增的故障恢复/断连路径）和若干 P2。该轮复审时分支还包含 `f3ac5f5`（另一 fork 的塔防玩法插件）。
+
+| 类别 | 问题 | 修法 |
+|---|---|---|
+| 新 P1 | `RpcShardClient.ensureSocket()` 建连途中调用 `close()`：只 `destroy()` 未传 Error（只发 close 不发 error），且无 close 监听、未清 `connecting`，调用会挂满 `timeoutMs`；`connect` 回调未检查 `closed`，关闭后可能复活 socket | `ensureSocket` 对建连中 socket 加 `once('close')` → `failConnect`；`connect` 回调开头 `if (this.closed)` 立刻失败；`close()` 先清 `connecting`，`pending.destroy(new Error('shard server 连接已关闭'))` 借 error 事件同步清理 timer 并 reject |
+| 新 P1 | `ShardedCluster.restore(snap)` 边检查边 `loadState`：缺片或半途某 shard `loadState` 失败时，已加载的 shard 停在新态、其余在旧态，但 `_fault` 仍为 null → 未隔离的撕裂集群 | 先整体校验所有 shard 状态存在（缺片一个 `loadState` 都不发、健康集群不受影响）；`loadState` 循环包 try/catch，任何失败置 `_fault` 再抛出；seed 比较改为 `snap.seed >>> 0` 与 `Cluster.restore` 一致；`snapshot()` 记录起始 tick，取完后校验 `_tick` 未变（并发 tick 成功的混合快照作废） |
+| P2 | `RpcShardClient.call()` RPC 超时只删 waiter、不丢 socket，半开连接会被后续 `restore()` 复用再次超时 | 超时直接 `dropSocket(socket, err)`（拒绝同连接全部等待者并销毁），下一次 `call()` 走 `ensureSocket()` 重连 |
+| P2 | `SequencerClient.close()` 只调 `ws.close()`，半开连接时等待者拖到超时；`waitForFrame`/`waitForNextFrame` 超时回调不移除 waiter | 抽出 `rejectPendingWaiters()`，`ws.on('close')` 与本端 `close()` 都立刻调用；两个 wait 超时回调先把自身从 waiter 数组移除 |
+| P2 | `ShardWorker`：`exit` 无条件覆盖 `error` 留下的原始死因；`postMessage` 同步抛错漏删 waiter；`close()` 不 reject 未 settle 的 `ready`；`WorkerCluster.create` 的 `initHashes()` 在 try/catch 外（失败泄漏线程） | `error`/`exit` 只在 `dead` 为空时写入；`call` 用 try/catch 删 waiter 并 reject；`close()` 调用 `readyRejectFn`；`create` 把 `initHashes()` 并入 try/catch，失败关闭全部 worker |
+| P2 | `NodeParallelExecutor` 用递增 rid 作稀疏数组下标；`error`/`exit` 死因被覆盖 | `waiters` 改 `Map<number, Waiter>[]`；`dead` 只在为空时写入 |
+| P2 | `gameplay-boundary` 扫描漏 `.cts/.js/.mjs` 与模板字符串动态 `import()`/`require()` | `walk` 扩到 `.ts|.mts|.cts|.js|.mjs`；`importSpecifiers` 增加模板字面量 `import(\`...\`)` 与 `require(\`...\`)` |
+| 测试清理 | round2 测试里 `mkSpecs` 死代码；Test 8 标题「带模块状态」实际未验证模块私有状态 | 删除未用 `mkSpecs`；标题改为「在线副本与新连接快照一致」 |
+
+**新增测试**：`src/__tests__/engine-p0-round3.test.ts` 6 例：
+1. `ShardedCluster.restore` 缺片先整体校验：0 次 `loadState`、fault 为 null；
+2. `restore` 半途 `loadState` 失败 → 置 `fault`，后续 tick / hashes 抛已隔离；
+3. `snapshot()` 期间并发 tick 推进 → 快照抛「已推进」作废，集群健康未隔离；
+4. `RpcShardClient` 建连途中 `close()` → 1s 内 reject 且 `closed=true`；
+5. `RpcShardClient` RPC 超时 → 丢弃第一条假死连接，下一次 call 自动建立第二条连接成功；
+6. `SequencerClient.close()` 在底层 ws 不回 close 事件时也立刻拒绝 `waitForFrame` / `waitForNextFrame`。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **86 files / 782 passed**（含同分支 `f3ac5f5` 塔防插件与 `aee7d32` 全部用例；本批新增 6 例）。
+
+**仍未处理（后续）**：分布式 epoch 围栏（`fromEpoch/toEpoch` 仍写死 0）、TCP/WS 鉴权与 TLS、慢客户端背压、每 tick 全量 stateHash/JSON 拷贝性能优化；注释内 import 误报（fail-closed）、64MB 上限小阈值单测、Sequencer.restore 走 worker/remote 后端的专门测试可继续补强。

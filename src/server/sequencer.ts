@@ -403,19 +403,7 @@ export class SequencerClient {
     ws.on('message', (data) => this.onMessage(data.toString()));
     ws.on('close', () => {
       this.closed = true;
-      const closedErr = new Error('连接已关闭');
-      for (const a of this.acks.values()) a.reject(closedErr);
-      this.acks.clear();
-      for (const w of this.tickWaiters) w.reject(closedErr);
-      this.tickWaiters = [];
-      for (const w of this.frameWaiters) w.reject(closedErr);
-      this.frameWaiters = [];
-      if (this.snapshotWaiter) {
-        this.snapshotError = new Error('连接已关闭（未收到快照）');
-        const w = this.snapshotWaiter;
-        this.snapshotWaiter = null;
-        w();
-      }
+      this.rejectPendingWaiters();
     });
     ws.on('error', () => {});
   }
@@ -589,13 +577,30 @@ export class SequencerClient {
     });
   }
 
+  /** 立刻拒绝所有等待中的 ack / 帧 / 快照等待者（本端 close() 或对端断开都调用，不依赖对端回 close 帧） */
+  private rejectPendingWaiters(): void {
+    const closedErr = new Error('连接已关闭');
+    for (const a of this.acks.values()) a.reject(closedErr);
+    this.acks.clear();
+    for (const w of this.tickWaiters) w.reject(closedErr);
+    this.tickWaiters = [];
+    for (const w of this.frameWaiters) w.reject(closedErr);
+    this.frameWaiters = [];
+    if (this.snapshotWaiter) {
+      this.snapshotError = new Error('连接已关闭（未收到快照）');
+      const w = this.snapshotWaiter;
+      this.snapshotWaiter = null;
+      w();
+    }
+  }
+
   /** 等权威帧追到 tick >= 目标（frame.tick 是已应用完的 tick 编号） */
   waitForFrame(tick: number): Promise<void> {
     if (this.lastServerFrame && this.lastServerFrame.tick >= tick) return Promise.resolve();
     if (this.closed) return Promise.reject(new Error('连接已关闭'));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`等待帧 tick=${tick} 超时（${this.timeoutMs}ms）`)), this.timeoutMs);
-      this.tickWaiters.push({
+      let timer!: ReturnType<typeof setTimeout>;
+      const waiter = {
         tick,
         resolve: () => {
           clearTimeout(timer);
@@ -605,15 +610,20 @@ export class SequencerClient {
           clearTimeout(timer);
           reject(e);
         },
-      });
+      };
+      timer = setTimeout(() => {
+        this.tickWaiters = this.tickWaiters.filter((x) => x !== waiter);
+        reject(new Error(`等待帧 tick=${tick} 超时（${this.timeoutMs}ms）`));
+      }, this.timeoutMs);
+      this.tickWaiters.push(waiter);
     });
   }
 
   waitForNextFrame(): Promise<SequencerFrame> {
     if (this.closed) return Promise.reject(new Error('连接已关闭'));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`等待下一帧超时（${this.timeoutMs}ms）`)), this.timeoutMs);
-      this.frameWaiters.push({
+      let timer!: ReturnType<typeof setTimeout>;
+      const waiter = {
         resolve: (f: SequencerFrame) => {
           clearTimeout(timer);
           resolve(f);
@@ -622,12 +632,19 @@ export class SequencerClient {
           clearTimeout(timer);
           reject(e);
         },
-      });
+      };
+      timer = setTimeout(() => {
+        this.frameWaiters = this.frameWaiters.filter((x) => x !== waiter);
+        reject(new Error(`等待下一帧超时（${this.timeoutMs}ms）`));
+      }, this.timeoutMs);
+      this.frameWaiters.push(waiter);
     });
   }
 
   close(): void {
     this.closed = true;
+    // 不依赖 ws.on('close')：半开连接/对端无响应时本端 close 也要立刻拒绝全部等待者
+    this.rejectPendingWaiters();
     try {
       this.ws.close();
     } catch {

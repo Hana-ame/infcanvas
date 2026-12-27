@@ -32,7 +32,7 @@ interface Waiter {
 
 export class NodeParallelExecutor implements ParallelExecutor {
   private readonly workers: Worker[] = [];
-  private readonly waiters: Waiter[][] = [];
+  private readonly waiters: Map<number, Waiter>[] = [];
   private readonly dead: (Error | null)[] = [];
   private nextRid = 1;
   private closed = false;
@@ -49,23 +49,23 @@ export class NodeParallelExecutor implements ParallelExecutor {
         execArgv: ['--import', 'tsx'],
       });
       const idx = i;
-      this.waiters.push([]);
+      this.waiters.push(new Map());
       this.dead.push(null);
       w.on('message', (msg: Reply) => {
-        const waiter = this.waiters[idx]?.[msg.rid];
+        const waiter = this.waiters[idx]?.get(msg.rid);
         if (!waiter) return;
-        delete this.waiters[idx][msg.rid];
+        this.waiters[idx].delete(msg.rid);
         if (msg.ok) waiter.resolve(msg.result);
         else waiter.reject(new Error(msg.error ?? 'worker 错误'));
       });
       w.on('error', (err) => {
         const e = err instanceof Error ? err : new Error(String(err));
-        this.dead[idx] = e;
+        if (!this.dead[idx]) this.dead[idx] = e;
         this.rejectAll(idx, e);
       });
       // worker 崩溃退出（OOM / process.exit）不会触发 error：必须监听 exit，否则 run() 的 Promise 永久挂起
       w.on('exit', (code) => {
-        if (this.closed) return;
+        if (this.closed || this.dead[idx]) return;
         const e = new Error(`entity-task worker 异常退出（code=${code}）`);
         this.dead[idx] = e;
         this.rejectAll(idx, e);
@@ -88,11 +88,10 @@ export class NodeParallelExecutor implements ParallelExecutor {
   }
 
   private rejectAll(idx: number, err: Error): void {
-    const list = this.waiters[idx] ?? [];
-    for (const key of Object.keys(list)) {
-      list[Number(key)]?.reject(err);
-      delete list[Number(key)];
-    }
+    const list = this.waiters[idx];
+    if (!list) return;
+    for (const w of list.values()) w.reject(err);
+    list.clear();
   }
 
   private call(wi: number, payload: Record<string, unknown>): Promise<unknown> {
@@ -100,11 +99,11 @@ export class NodeParallelExecutor implements ParallelExecutor {
     if (this.dead[wi]) return Promise.reject(this.dead[wi]!);
     return new Promise((resolve, reject) => {
       const rid = this.nextRid++;
-      this.waiters[wi][rid] = { resolve, reject };
+      this.waiters[wi].set(rid, { resolve, reject });
       try {
         this.workers[wi].postMessage({ rid, ...payload });
       } catch (err) {
-        delete this.waiters[wi][rid];
+        this.waiters[wi].delete(rid);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });

@@ -47,10 +47,6 @@ async function waitUntil(cond: () => boolean, label: string, timeoutMs = 3000): 
 
 describe('第二轮 P0/P1 回归：故障隔离、崩溃退出、恢复与竞态', () => {
   it('隔离态禁止导出撕裂快照：hashes/stateHash/snapshot 抛已隔离；restore 后恢复', async () => {
-    const mkSpecs = (): ShardSpec[] => [
-      { id: 'A', modules: createAsyncDemoModules('A', { delayMs: 0 }) },
-      { id: 'B', modules: createAsyncDemoModules('B', { delayMs: 0 }) },
-    ];
     const wc = await WorkerCluster.create({
       seed: 201,
       shards: [
@@ -277,7 +273,7 @@ describe('第二轮 P0/P1 回归：故障隔离、崩溃退出、恢复与竞态
     }
   }, 20000);
 
-  it('WorkerCluster 走 Sequencer.handoff：在线副本与新连接快照一致（带模块状态）', async () => {
+  it('WorkerCluster 走 Sequencer.handoff：在线副本与新连接快照一致', async () => {
     const specs = (): ShardSpec[] => [
       { id: 'A', modules: createAsyncDemoModules('A', { delayMs: 0 }) },
       { id: 'B', modules: createAsyncDemoModules('B', { delayMs: 0 }) },
