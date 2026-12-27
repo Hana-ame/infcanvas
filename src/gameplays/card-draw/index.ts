@@ -325,5 +325,27 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
       k.addSystem(behavior);
       k.provide(CARD_DRAW_MODULE_ID, api);
     },
+
+    /** 实体迁出（handoff 第一步）：把该 actor 的抽卡状态打包，并从源 shard 的队列/actor 表摘除；没 enroll 过则无状态可带 */
+    handoffOut(k: Kernel, eid: number): unknown {
+      const state = k.slice<CardDrawState>(CARD_DRAW_MODULE_ID, () => ({ order: [], actors: {} }));
+      const a = state.actors[eid];
+      if (!a) return undefined;
+      const orderIndex = state.order.indexOf(eid);
+      delete state.actors[eid];
+      state.order = state.order.filter((x) => x !== eid);
+      return { actor: JSON.parse(JSON.stringify(a)), orderIndex };
+    },
+
+    /** 实体迁入（handoff 第二步）：恢复 actor 状态，并尽量回到原队列位置（orderIndex 夹取到当前长度） */
+    handoffIn(k: Kernel, eid: number, data: unknown): void {
+      const state = k.slice<CardDrawState>(CARD_DRAW_MODULE_ID, () => ({ order: [], actors: {} }));
+      const pack = data as { actor: CardActorState; orderIndex: number };
+      state.actors[eid] = JSON.parse(JSON.stringify(pack.actor)) as CardActorState;
+      if (!state.order.includes(eid)) {
+        const at = Math.max(0, Math.min(state.order.length, pack.orderIndex ?? state.order.length));
+        state.order.splice(at, 0, eid);
+      }
+    },
   };
 }

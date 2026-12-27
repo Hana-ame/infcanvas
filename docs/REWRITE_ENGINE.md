@@ -1,6 +1,6 @@
 # 重构 · 统一逻辑引擎 v4（branch `rewrite/v4-core`）
 
-> 2026-12-27 · 新增 `src/engine/**` + `src/gameplays/card-draw/**` + 2 个测试文件 + 本 doc；旧 `src/sim` / `src/mods` / `src/client` 一个字节没动。
+> 2026-12-27 · 新增 `src/engine/**`（state/kernel/rand/hash/parallel/cluster）+ `src/gameplays/card-draw/**` + `src/server/{worker-modules,entity-task-worker,parallel-node,shard-worker,cluster-worker,sequencer}.ts` + 7 个引擎测试文件（+ 2 个测试 helper）+ 本 doc；旧 `src/sim` / `src/mods` / `src/client` 一个字节没动。
 > 指令：用户「比如抽卡玩法只做抽卡，卡一个新的 branch 写进去。背后的逻辑引擎你得统一一下。」
 
 ## 1. 旧引擎为什么「不统一」——现场取证
@@ -99,24 +99,39 @@ cd.addOnEnd((actor, card, reason) => {
 
 | 文件 | 行数 | 说明 |
 |---|---:|---|
-| `src/engine/state.ts` | 82 | 纯数据 state 类型 + `createKernelState`（含 seed/tick/inbox/outbox/outSeq） |
-| `src/engine/kernel.ts` | 406 | `Kernel`（state/entities/systems/commands/rng/rand/messages/modules/api/slices）+ `statelessRand` |
-| `src/engine/cluster.ts` | 206 | `Cluster`（多 shard harness：消息路由 / 命令定序 / 快照）+ `deriveShardSeed` |
-| `src/engine/index.ts` | 18 | 公开面 |
-| `src/gameplays/card-draw/index.ts` | 328 | 抽卡玩法（只做抽卡） |
-| `src/__tests__/engine-core.test.ts` | 178 | 9 用例：模块拓扑 / 系统 after / 命令 / 实体 / slice / 确定性+快照 / 边界 |
+| `src/engine/state.ts` | 95 | 纯数据 state 类型 + `createKernelState` + `ID_STRIDE`（含 seed/idBase/epoch/tick/inbox/outbox/outSeq） |
+| `src/engine/kernel.ts` | 606 | `Kernel`（state/entities/systems/commands/rng/rand/messages/modules/api/slices + stateHash/adopt/exportEntity/importEntity/resolveBatches/tickAsync/parallelForEach） |
+| `src/engine/rand.ts` | 58 | 无状态随机：`statelessRand` / `mix32` / `hashStr` / `randStream` |
+| `src/engine/hash.ts` | 41 | `stableStringify`（key 排序规范化）+ `hashValue`（16 hex 指纹） |
+| `src/engine/parallel.ts` | 48 | 按实体并行的数据形状：`EntityView / EntityPatch / PATCH_REMOVE / EntityTaskFn / ParallelRunRequest / ParallelExecutor / entityRndStream` |
+| `src/engine/cluster.ts` | 346 | `Cluster`（进程内多 shard harness：消息路由 / 命令定序 / 快照 / hashes 对账 / handoff / resetShard+epoch / tickAsync）+ `deriveShardSeed` / `compareHashes` |
+| `src/engine/index.ts` | 37 | 公开面 |
+| `src/gameplays/card-draw/index.ts` | 350 | 抽卡玩法（只做抽卡）+ `handoffOut / handoffIn` |
+| `src/server/worker-modules.ts` | 29 | worker 侧按入口装载 `GameplayModule[]` |
+| `src/server/entity-task-worker.ts` | 58 | 并行任务 worker：按实体跑 `parallelTasks[taskId]` |
+| `src/server/parallel-node.ts` | 115 | `NodeParallelExecutor`（worker_threads 线程池，`ParallelExecutor` 实现） |
+| `src/server/shard-worker.ts` | 96 | 一个 worker 长驻一个 shard 的 Kernel（info / step / snapshot / exportEntity / loadState 协议） |
+| `src/server/cluster-worker.ts` | 279 | `WorkerCluster`（真多核 shard 集群，与进程内 `Cluster` 逐位一致） |
+| `src/server/sequencer.ts` | 414 | `Sequencer`（WebSocket 权威）+ `SequencerClient`（本地副本逐帧对账 / 快照重连） |
+| `src/__tests__/engine-core.test.ts` | 178 | 9 用例：模块拓扑 / 系统 after / 命令 / 实体 / slice / 确定性+快照 / 边界（含 engine 只 import './'） |
 | `src/__tests__/card-draw.test.ts` | 271 | 12 用例：权重公式 / 承诺到期 / 熟练度衰减 / `_stun` / 轮盘分布 / 确定性 / action dt / beforeCommit 预留 / 抽卡闸 / forceCard+unenroll / 多 Kernel 隔离 |
-| `src/__tests__/engine-cluster.test.ts` | 300 | 11 用例：无状态 rand（顺序无关/流/分布/快照）/ 消息 T+1 投递与 (from,seq) 排序 / 无 handler 忽略 / 重复与未知目标抛错 / shard 顺序无关 / 命令全序+广播+日志 / 快照续跑 |
+| `src/__tests__/engine-cluster.test.ts` | 300 | 11 用例：无状态 rand / 消息 T+1 投递与 (from,seq) 排序 / shard 顺序无关 / 命令全序+广播+日志 / 快照续跑 |
+| `src/__tests__/engine-handoff.test.ts` | 258 | 11 用例：stateHash / compareHashes / adopt-export-import / 跨 shard handoff（含 card-draw actor）/ 失败不动源 / epoch 围栏（resetShard、陈旧 pending 丢弃）/ shard id 段 |
+| `src/__tests__/engine-parallel.test.ts` | 208 | 7 用例：access 批次 / parallel 缺 access 抛错 / parallelForEach 内联 / patch 合并与 $remove / 改 id/kind 抛错 / 同步 tick 撞异步抛错 / `NodeParallelExecutor` 与内联逐位一致 + worker 错误回传 |
+| `src/__tests__/engine-worker.test.ts` | 89 | 2 用例：WorkerCluster ≡ Cluster 逐 tick hashes 全等 + 终态 snapshot 全等 + handoff 一致 / worker 错误传播 |
+| `src/__tests__/engine-sequencer.test.ts` | 130 | 2 用例：ack 定序→step 广播→副本逐帧对账→掉线 snapshot 重连→离线重放一致 / autoTick 实时冒烟 |
+| `src/__tests__/helpers/demo-modules.ts` | 60 | 测试用模块入口（card-draw + demo.world 系统 + spawn/pulse 命令 + 跨 shard pulse） |
+| `src/__tests__/helpers/needs-modules.ts` | 56 | 测试用 `parallelTasks`（needs.decay / needs.stamina）+ 两个 parallel 系统 |
 
-验证（2026-12-27 追加分布式改造后重跑）：
+验证（2026-12-27 做完整后重跑）：
 
-- `npx vitest run src/__tests__/engine-cluster.test.ts src/__tests__/engine-core.test.ts src/__tests__/card-draw.test.ts` → 3 files / 32 passed
 - `npx tsc --noEmit` → 0 错
-- `npx vitest run` → 70 files / 688 passed（旧 656 + 新 32，旧用例零改动）
+- `npx vitest run` → **74 files / 710 passed**（上轮 70/688 + engine-handoff 11 + engine-parallel 7 + engine-worker 2 + engine-sequencer 2；旧用例只改了 `engine-cluster.test.ts` 2 行 pending 期望补 `fromEpoch/toEpoch`）
+- 引擎相关 7 个测试文件合计 54 用例：engine-core 9、card-draw 12、engine-cluster 11、engine-handoff 11、engine-parallel 7、engine-worker 2、engine-sequencer 2
 
 ## 5. 下一步（建议顺序）
 
-1. ✅ 本 branch：Kernel + card-draw 只做抽卡；✅ 分布式 + 多核协同底座（§6：无状态 rand + 跨 shard 消息 + Cluster harness）
+1. ✅ 本 branch：Kernel + card-draw 只做抽卡；✅ 分布式 + 多核协同底座（§6.1–§6.2）；✅ 做完整五项：stateHash 对账 / 实体 handoff + epoch 围栏 / WorkerCluster / parallelForEach + NodeParallelExecutor / WebSocket Sequencer（§6.3–§6.10）
 2. 迁移第一批：pawn 模块（实体 + 移动/寻路/冷却 system，接走旧 `stepPawn` 的杂项）→ needs → gathering → building → cooking → …
 3. RimWorld 外挂层逐模块定去留（anatomy-health / genetics-skills / triad-specialization / culinary-dishes / power-fog-engine / rooms-power-fog / mmo-* / npc-bases / multiplayer-raid / rimworld-work / rimworld-ecology-butcher / corpse-youtube-play / social-trade-weathering / hpa-infinite / architect-defs）：留下的按 `GameplayModule` 写，不许再回头改 Kernel。
 4. 行为验收：旧 `golden.test.ts` 的指纹 + `survival-loop.test.ts` 当黑盒基线，新引擎在同样 seed 上跑等价 transcript 后再换血。
@@ -127,6 +142,7 @@ cd.addOnEnd((actor, card, reason) => {
 
 > 用户：「逻辑引擎怎么做，要满足分布式+多核协同的。」
 > 已落地：无状态随机 `k.rand` / `k.randStream` / `statelessRand`、跨 shard 消息 `k.send` / `k.onMessage`、`state.seed/tick/inbox/outbox/outSeq`、`src/engine/cluster.ts` 的 `Cluster`（进程内多 shard harness）+ `engine-cluster.test.ts` 11 用例。旧 `src/sim` 仍然零改动。
+> 做完整（同日）：§6.3–§6.10 的五项——stateHash 对账、实体 handoff + epoch 围栏、worker_threads 的 WorkerCluster、parallelForEach + NodeParallelExecutor、WebSocket Sequencer 原型——也全部落地并有测试。
 
 ### 6.1 为什么不能「多开线程跑同一个 Sim」
 
@@ -207,37 +223,145 @@ c.tick(0.1); // 全局 tick +1
 
 **确定性不变量（`src/__tests__/engine-cluster.test.ts` 钉住）**：shard 传入顺序无关（`[A,B]` 与 `[B,A]` 终态逐字段一致）；消息 `T+1` 投递且 `(from,seq)` 排序；命令 `(tick,seq)` 全序 + `'*'` 广播 + `commandLog` append-only；过期命令提交抛错；未知目标抛错；快照续跑一致。
 
-### 6.3 真正上多核 / 上多机的落点（未实现，接口已就位）
+### 6.3 真多核 / 真分布式：五项落地一览
 
-| 步骤 | 做法 | 为什么现在的口子够用 |
-|---|---|---|
-| **shard runner = worker** | 每个 shard 的 `Kernel` 搬进一个 `worker_threads.Worker`（或浏览器 `Web Worker`）；主线程/协调者只做「收集命令 → 广播 → 收 outbox → 路由 → 发回各 worker」 | `Kernel` 的全部持久态 = JSON `KernelState`；shard 之间只有消息，没有共享引用。只要把 `Cluster.tick` 的第 3 步「同步循环」换成「postMessage + `Promise.all` 等全部 shard 回报」，语义与进程内版本逐位一致 |
-| **真分布式（多机）** | 一个 **Sequencer**（服务端/leader）负责定序：收客户端命令赋予 `(tick, seq)` 写进命令日志并广播；负责消息路由（或让 shard 点对点发，Sequencer 只定序）；每 N tick 对一次 `stateHash` | 命令日志是唯一权威输入；同 seed + 同日志 ⇒ 同终态。`Cluster.tick` 的 1/2/4 步本来就是「纯定序 + 纯路由」，不碰玩法 |
-| **shard 搬家（负载均衡）** | 停 shard → `snapshot` → 另一台机器 `Kernel.create({state, modules})` → 带 **epoch**（旧 epoch 的消息/命令一律丢弃）→ 继续 | snapshot 自带 `inbox/outbox/outSeq`；`(from, seq)` 序列号可做去重幂等 |
-| **副本 / 容灾** | 跟随者跑同一串命令日志，比对 `stateHash`（每 N tick）；落后了用 `snapshot + replay` 追 | 确定性三件套（无状态 rand、tick 时钟、命令日志）保证副本能逐位复现 |
-| **实体跨 shard 迁移** | 导出实体 + 它的 slice 切片，打包成 `handoff` 消息发目标 shard；期间源 shard 把该实体标 `frozen` | 实体 id 全局由 `nextId` 分配会有冲突 → 迁移时 id 改为 `spawn` 时带 shard 前缀的字段，或由 Sequencer 发号（待做） |
+| # | 能力 | 落点 | 测试 |
+|---|---|---|---|
+| 1 | 状态对账指纹 | `Kernel.stateHash()`（`hashValue(state)` 16 hex，key 排序规范化）；`Cluster.hashes()` → `{tick, shards:{id:hash}, pending:hash}`；`Cluster.stateHash()`；`compareHashes(local, remote)` → `{ok, diffs[]}`（逐项 `tick:` / `shard <id>:` / `pending:`） | `engine-handoff.test.ts` / `engine-worker.test.ts` / `engine-sequencer.test.ts` |
+| 2 | 实体 handoff + epoch 围栏 | `Kernel.exportEntity(eid)` / `importEntity(packet)`（逐模块 `handoffOut` / `handoffIn` 打包/还原）；`Cluster.handoff(from, to, eid)`；`KernelState.epoch`；`InMessage{fromEpoch, toEpoch}`；`Cluster.resetShard(id, {seed?, state?})` | `engine-handoff.test.ts` 11 用例 |
+| 3 | worker_threads 真多核 shard runner | `src/server/shard-worker.ts`（一个 worker 长驻一个 shard 的 Kernel）、`src/server/cluster-worker.ts` 的 `WorkerCluster`（管线与进程内 `Cluster` 同构，`Promise.all` barrier） | `engine-worker.test.ts`：与 `Cluster` 逐 tick `compareHashes` 全等 + 终态 `snapshot()` 全等 |
+| 4 | shard 内按实体并行 | `Kernel.parallelForEach(kind, taskId, params?, opts?)`（async）、`SystemDef.parallel` / `SystemDef.access`、`Kernel.tickAsync(dt)`、`GameplayModule.parallelTasks`；`src/server/parallel-node.ts` 的 `NodeParallelExecutor`（worker 线程池） | `engine-parallel.test.ts` 7 用例：内联 ≡ worker 池逐位一致 |
+| 5 | 网络 Sequencer 原型 | `src/server/sequencer.ts`：`Sequencer`（WebSocket 权威，`(tick,seq)` 定序，帧广播）+ `SequencerClient`（本地 `Cluster.fromSnapshot` 副本，每帧 `compareHashes` 对账；掉线重连先收全量 snapshot 再追帧） | `engine-sequencer.test.ts` 2 用例 |
 
-### 6.4 shard 内的多核：按实体并行（热区在同一个 shard 时）
+### 6.4 对账：stateHash / hashes / compareHashes
 
-「殖民地全员都挤在一个 chunk 里」是最常见的热点——shard 分片切不开它。这一层设计定下来，但**本轮未实现**（`parallelFor` 还没写）：
+```ts
+const a = Cluster.create({ seed: 7, shards: specs });
+const b = Cluster.fromSnapshot(a.snapshot(), specs);
+a.tick(0.1); b.tick(0.1);
+a.hashes();        // { tick: 1, shards: { A: '…16hex', B: '…16hex' }, pending: '…16hex' }
+a.stateHash();     // hashValue(hashes()) → 整个集群一个 16 hex 指纹（可放日志 / 心跳 / 对账包）
+compareHashes(a.hashes(), b.hashes()); // { ok: true, diffs: [] }
+```
 
-1. **只读快照**：本 tick 的读集是上一 tick 结束的 state；各 worker 拿到同一份只读拷贝（或由 `SystemDef.access: { reads, writes }` 声明后引擎只拷需要的切片）。
-2. **随机只走 `k.rand(domain, eid, …)`**：按实体身份取数 → 实体在哪个核算、按什么顺序算都不改值。
-3. **按实体 id 排序合并 patch**：worker 只产出 patch（`{eid, fields, events}`），主线程按 eid 升序逐条应用；写冲突由 `SystemDef` 的写声明在装配期就暴露（两个并行系统抢写同一实体 → 报错，退回串行）。
-4. 适合这层的是纯 per-entity 系统（needs 衰减、冷却递减、外观/特质计算）；有跨实体交互的（寻路、战斗选目标）留串行或下一阶段再做。
+- `Kernel.stateHash()` = `hashValue(this.state)`：`stableStringify` 做 key 递归排序（undefined 字段剔除、NaN → null）→ 双 32 位混洗 → 16 位 hex。**只依赖 state 的 JSON 值**，与对象 key 插入顺序无关 → 跨进程 / 跨机器可对。
+- `Cluster.hashes()` 把 `pending` 也纳入（在途消息丢了也算分叉）；`tick` 不同 → `tick: a ≠ b`。
+- 用法：副本每 N tick 比一次；对账不一致就报 `diffs`（哪个 shard / pending 分叉），再用「快照 + 重放」追（§6.8）。
 
-### 6.5 反模式（写玩法模块时别踩）
+### 6.5 实体 handoff + epoch 围栏
 
-- 并行系统里调 `k.rng()`（有游标，依赖调用顺序）→ 用 `k.rand(domain, key)` / `k.randStream`。
-- 并行系统里写别的实体 / 读全局可变表（`pawnMap`、`cards.ts` 那种模块级 scratch）→ 只读快照 + 输出 patch。
-- 用 `Date.now()` / `Math.random()` / `performance.now()` → 时间只用 `k.state.time`、`k.state.tick`。
-- 用跨 shard 消息做「同 tick 内请求-响应」（等到下一 tick 才回）→ 回合同步要写成两阶段：T 发请求、T+1 收请求回响应、T+2 收响应；或把两个 shard 合成一个。
-- 依赖 shard 在数组里的下标做种子 → 用 `deriveShardSeed(seed, id)`。
+**id 全局唯一（先给 shard 分 id 段）**：`KernelState.idBase`（单 Kernel 默认 1）。`Cluster`（以及 `WorkerCluster`）按 `shardIds`（字典序）的 rank 给每个 shard 分配互不相交的 id 段：`idBase = 1 + rank × ID_STRIDE`（`ID_STRIDE = 1_000_000`，`state.ts` 定义、`engine/index.ts` 导出）。`spawn` 只在本段 `[idBase, idBase+ID_STRIDE)` 内分配（跳过已被 `adopt` 占用的号，段耗尽响亮抛错）；`adopt` 只在自己段的 id 才前移 `nextId`，**别处 shard 迁来的 id 不动本 shard 的分配游标** → 同一 Cluster 任意两个 shard 实体 id 不撞号，handoff 保留 id 安全（例：shard A 的实体从 1 起、shard B 从 1_000_001 起）。
 
-### 6.6 待做清单（按顺序）
+**实体打包（模块自己带状态）**：
 
-1. `worker_threads` / Web Worker 版的 shard runner（把 `Cluster.tick` 第 3 步并行化，加 `Promise.all` barrier；in-process 版保留为单测基线，两者结果须逐位一致）。
-2. `stateHash`（对 `KernelState` 规范化 JSON 做 64 位 hash）+ 第 N tick 对账脚本。
-3. 网络 Sequencer 原型（WebSocket）：命令广播、`(tick, seq)` 分配、掉线玩家用 `snapshot + replay` 重连。
-4. 实体 `handoff` 消息 + epoch 围栏（配合 chunk 聚合的分片策略）。
-5. `parallelFor` + `SystemDef.access` 声明式并行调度（值先只给 `needs` 这类纯 per-entity 系统）。
+```ts
+export interface GameplayModule {
+  // …
+  handoffOut?(k: Kernel, eid: number): unknown;           // 实体迁出前：把「按实体 eid 挂在模块里的状态」摘出来打包
+  handoffIn?(k: Kernel, eid: number, data: unknown): void; // 实体迁入后：把它装回去
+}
+```
+
+`card-draw` 已实现：`handoffOut` 把 `state.actors[eid]` 摘走 + 记 `orderIndex`（并维护 `state.order`）；`handoffIn` 恢复 `actors[eid]` 并插回 `order` 原位。`card-draw.behavior` 遍历 `order` 时实体不存在就 skip。`Kernel.importEntity(packet)` 收编时对未注册的模块包静默忽略（灰度）。
+
+**Cluster.handoff(from, to, eid)**：源 shard `exportEntity`（逐模块 `handoffOut` → `despawn`）→ `HANDOFF_KIND('__handoff')` 消息直接进目标 `pending`（`fromEpoch = 源 epoch`、`toEpoch = 目标当前 epoch`、`seq = 源 outSeq++`）→ **下一 tick 开头**目标 `flushInbox` 遇 `HANDOFF_KIND` 调 `importEntity`。源状态变化立刻生效；错误（没有实体 / 源=目标 / 未知 shard）抛错且不动状态。`HANDOFF_KIND` 是引擎保留 kind，用户 `onMessage('__handoff')` 抛错。
+
+**epoch 围栏**：`KernelState.epoch`（初始 0）。`Cluster.resetShard(id, { seed?, state? })`：新 Kernel 的 `epoch = 旧 epoch + 1`，清空该 shard 的 `pending`（计入 `droppedStaleCount`）；另外投递时 `InMessage.toEpoch !== 目标.state.epoch` 的消息一律丢弃并计入 `droppedStaleCount` → 即使「旧快照 + 新 pending」拼在一起（异地重载 / 网络延迟），旧世代消息也进不了新世代 state。`Cluster.epochOf(id)` 读当前世代。`WorkerCluster` 目前 epoch 恒 0（不做 resetShard）。
+
+### 6.6 真多核 shard runner：WorkerCluster
+
+| 文件 | 职责 |
+|---|---|
+| `src/server/worker-modules.ts` | `loadWorkerModules(entry, ctx)`：worker 里动态 import 入口（default 或具名 `createWorkerModules` 导出 `({ shardId, config }) => GameplayModule[]`） |
+| `src/server/shard-worker.ts` | 一个 worker 长驻一个 shard 的 `Kernel`。协议（每请求带 `rid`，回 `{rid, ok:true, result}` / `{rid, ok:false, error}`）：`info → {hash,tick,epoch}`；`step {dt, inbox, commands}` → `{outbox, hash, tick}`；`snapshot → KernelState`；`exportEntity {eid} → {packet, seq}`（只打包，不自己发）；`loadState {state} → {hash}`。启动 post `{ready}` |
+| `src/server/cluster-worker.ts` | `WorkerCluster.create({seed, shards:[{id, seed?, modulesEntry, modulesConfig?}]})` → 起 N 个 Worker，向每个 shard 传入与 `Cluster` 同规则的 `nextIdBase`。方法：`submit / tick(dt) / handoff(from,to,eid) / hashes() / stateHash() / snapshot() / terminate()` |
+
+`WorkerCluster.tick(dt)` 与进程内 `Cluster.tick` 的 5 步一一对应：主线程清空 pending → 命令按 `(tick,seq)` 分到各 shard → `Promise.all(shardIds.map(step))`（**真多核**：每个 shard 一个线程，各跑 `kernel.tickAsync`）→ 收 outbox 路由写 pending（`fromEpoch:0, toEpoch:0`）→ `tick+1`。worker 的模块入口用 `execArgv: ['--import','tsx']`（Node 22 + tsx）直接跑 `.ts` 入口（worker 是独立 Node 线程，不走 vitest 模块图——所以通过文件 URL / 绝对路径动态 import，模块对象与进程内的那份互不相干，状态独立）。
+
+**契约（`engine-worker.test.ts` 钉住）**：同 seed + 同命令 + 同入口 ⇒ 与进程内 `Cluster` 每 tick `compareHashes(wc.hashes(), cluster.hashes())` 全等；终态 `await wc.snapshot()` 与 `cluster.snapshot()` 深度全等（含 card-draw actor、跨 shard 消息日志、pending）；handoff 同样一致；worker 侧错误（无实体 / 未知命令 / 未知 shard / 源=目标）经 Promise reject 带回主线程。
+
+### 6.7 shard 内按实体并行：parallelForEach / access / NodeParallelExecutor
+
+**系统声明**：
+
+```ts
+export interface SystemAccess { reads?: readonly string[]; writes?: readonly string[] } // 'entity:<kind>' / 'slice:<key>' …
+export interface SystemDef {
+  id: string; after?: string[];
+  update?: (k: Kernel, dt: number) => void | Promise<void>;
+  access?: SystemAccess;   // parallel: true 时必填
+  parallel?: boolean;      // 标了必须走 tickAsync（同步 tick 遇异步/parallel 系统 → 抛错提示改用 tickAsync）
+}
+export interface GameplayModule {
+  id: string; requires?: string[];
+  setup(k: Kernel): void;
+  parallelTasks?: Record<string, EntityTaskFn>;  // 按实体并行任务的纯函数表（可被 worker 线程池装载）
+  // …
+}
+```
+
+**并发批次（装配期暴露写冲突）**：`resolveBatches()` 按 after 拓扑执行序**把相邻的 parallel 系统合并成一批**并发执行（`Promise.all`）——前提是 access 声明的写集互不相交、且不读对方写的资源（`accessCompatible`：A.writes∩B.writes、A.writes∩B.reads、B.writes∩A.reads 任一非空即不兼容）；不满足、没标 parallel、或中间隔着非 parallel 系统，就另起一批 → 串行。同批内读写不相交 ⇒ 并发与串行结果逐位一致。`systemBatchIds()` 可看分层结果。
+
+**`await k.parallelForEach(kind, taskId, params?, opts?: { domain? })`**（async，只能在 `tickAsync` 的异步系统里调）：
+
+1. 目标 = `kind` 的全部实体按 `id` 升序；空集返回 0。
+2. 给每个实体做 JSON 深拷贝视图（`EntityView`）；随机用 `entityRndStream(seed, tick, domain, eid)`（= `randStream(seed, tick, domain, [eid])`）——**只由 (seed,tick,domain,eid) 决定，跟哪个线程算无关**。
+3. `KernelOptions.executor`（`ParallelExecutor`）存在 → `await executor.run({taskId, seed, tick, domain, entities: views, params})` 并校验返回长度；不存在 → 本线程逐个调 `module.parallelTasks[taskId]`（内联基线）。
+4. 合并：结果按 eid 升序逐条 apply —— `patch[PATCH_REMOVE] === true` → `despawn`；否则逐 key 写 `entity[key] = val`（改 `id`/`kind`/`$remove` 抛错）。返回 applied 数。
+5. 错误文案：任务未注册 → `并行任务未注册：<taskId>`；重复注册 → `并行任务重复：…`；parallel 系统没声明 access → `系统 <id> 标了 parallel 但没声明 access（reads/writes）`；同步 `tick` 撞到异步/parallel 系统 → `系统 <sys.id> 是异步的（或被标成了 parallel）：请用 tickAsync(dt) 驱动`。
+
+**`NodeParallelExecutor`（`src/server/parallel-node.ts`）**：`await NodeParallelExecutor.create({ size?, modulesEntry, modulesConfig? })` 起 worker 线程池（缺省 `min(4, max(1, availableParallelism()-1))` 个；每个 worker 是 `src/server/entity-task-worker.ts`，同一套 `parallelTasks` 从 `modulesEntry` 装载，`create` 时 `ping` 预热）；`run(req)` 按 `ceil(n/size)` 切块 `Promise.all` 派给 worker 逐实体跑任务，按块序拼回；`terminate()` 后再 `run` 抛错。**契约（`engine-parallel.test.ts`）**：worker 池与内联逐位一致（`snapshot()` 全等）；worker 侧任务错误传回主线程。
+
+### 6.8 网络 Sequencer 原型（WebSocket）
+
+`src/server/sequencer.ts`：
+
+```ts
+const seq = await Sequencer.start({
+  seed: 31, dt: 0.5, shards: specs,
+  autoTick: false,                       // true 时 setInterval(tickMs ?? 100) 自动 step()
+  tickMs: 100,
+  port: 0,                               // 0 = 随机端口；只听 127.0.0.1
+  allowCommands: ['spawn', 'pulse'],     // 白名单；不给 = 允许一切已注册命令
+});
+seq.url;        // ws://127.0.0.1:<port>
+seq.step();     // 同步推进一个 tick，返回 SequencerFrame{tick, dt, commands, hashes, hash} 并广播
+seq.tick;       // = cluster.currentTick（下一次 step 的 tick 编号）
+seq.authoritative; // 权威 Cluster（appliedCommands() / hashes() / stateHash() / kernel(id)）
+await seq.stop();
+```
+
+协议（JSON）：
+
+- 服务端 → 客户端：连接建立立刻 `{t:'snapshot', dt, snapshot: ClusterSnapshot, hashes}`；之后每 tick `{t:'frame', tick, dt, commands: TickCommand[], hashes, hash}`。
+- 客户端 → 服务端：`{t:'cmd', id, type, args?, target?}` → `{t:'ack', id, ok:true, tick, seq}` 或 `{t:'ack', id, ok:false, error}`。服务端把命令的 `tick` 设为**当前** `cluster.currentTick`、`seq` 由 `nextSeq`（从 1 单调递增）分配 → 写进 `cluster.submit`。白名单外 → `命令不在白名单：…`；`target` 缺省 `'*'`（广播），非 `'*'` 先验 `cluster.kernel(target)`（未知 → `未知 shard：…`）。
+
+`SequencerClient`（客户端本地副本）：
+
+```ts
+const c = await SequencerClient.connect(seq.url, { specs, timeoutMs? });
+c.replica;        // Cluster.fromSnapshot(首帧 snapshot) → 之后每帧喂 commands + tick(dt)
+c.checks;         // ReplicaCheck[]：每帧 {tick, ok, diffs, local, remote}；inSync = 最近一帧 ok
+c.send(type, args?, target?); // Promise<{tick, seq}>
+await c.waitForFrame(t);      // frame.tick >= t 的帧已处理完
+await c.waitForNextFrame();
+c.replica.stateHash(); c.lastServerFrame; c.close();
+```
+
+- **逐帧对账**：收到 `frame` 且 `frame.tick === replica.currentTick` → `replica.submit(...frame.commands)` → `replica.tick(frame.dt)` → `compareHashes(replica.hashes(), frame.hashes)` 入 `checks`。`frame.tick` 比本地副本大 → 记一条 `ok:false` 的帧缺口（理论上不出现）；小 → 旧帧忽略（重连前遗留）。
+- **掉线重连（snapshot + 追帧）**：客户端重连（新 `SequencerClient.connect`）→ 先收全量 `ClusterSnapshot`（含 `pending` 在途消息与 `commandLog`）→ `Cluster.fromSnapshot` 直接与权威同 hash → 之后继续按帧追。**离线重放**：`Cluster.create({seed, shards})` 上把 `seq.authoritative.appliedCommands()` 按 tick 重放（每 tick 先 submit 该 tick 命令再 `tick(dt)`）→ 与权威 `compareHashes` 全等（`engine-sequencer.test.ts` 钉住）。
+- 注意：Sequencer 目前把权威跑在进程内 `Cluster` 上（定序、step、广播、重连都在），没有接 `WorkerCluster`（要接只需把 `step()` 里的 `this.cluster.tick(dt)` 换成 `await this.wc.tickAsync(dt)` 并把 snapshot/hashes/commands 接口对齐；列入后续）。
+
+### 6.9 踩坑与测试事实
+
+- `npx tsc --noEmit` → 0 错；`npx vitest run` → **74 files / 710 passed**（2026-12-27 做完整后全量重跑；其中引擎相关 7 个文件 54 用例）。
+- worker_threads 里跑 TypeScript 入口：`new Worker(new URL('./xxx.ts', import.meta.url), { execArgv: ['--import', 'tsx'] })` 在 Node 22.23 + tsx 4.x 下可用，vitest 2.x 里同样生效（worker 自己走 tsx loader，不走 vitest 转换）。
+- 一个真 bug（被 `engine-worker.test.ts` 抓出来）：最初 shard 各自 `nextId` 从 1 起 → A、B 各 spawn 一只鼠都是 id 1，handoff A→B 撞号 `adopt 实体 id 冲突：1`。修法 = §6.5 的 shard id 段（`idBase = 1 + rank × ID_STRIDE`；`Cluster` 与 `WorkerCluster`/`shard-worker` 同规则传 `nextIdBase`）。
+- Sequencer 语义：`Cluster.handoff` 最初走 `src.send` 进 outbox 会延迟到「handoff 后第 2 个 tick」才收编；改为直接推进目标 `pending`（`fromEpoch/toEpoch` 盖当前世代、`seq = 源 outSeq++`），下一个 tick 开头收编（与 `send` 的 T+1 语义一致）。
+
+### 6.10 遗留 / 下一步
+
+1. `WorkerCluster` 补 `resetShard` / epoch（目前 epoch 恒 0；`shard-worker.ts` 已有 `loadState`，`WorkerCluster` 暴露出来 + 传 epoch 递增即可）。
+2. Sequencer 接 `WorkerCluster` + 多机版 Sequencer 的持久化 commandLog / 鉴权 / 心跳。
+3. 旧 `src/sim` 玩法逐模块迁到 `GameplayModule`（`pawn` → `needs` → `gathering` → `building` → …）；`needs` 适合当第一个 `parallelForEach` 真实用户。
+4. 行为验收：旧 `golden.test.ts` / `survival-loop.test.ts` 黑盒基线在新引擎等价 transcript 后换血；最后删旧 `src/sim` / `src/mods`。

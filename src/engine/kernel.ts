@@ -29,18 +29,52 @@
 
 import {
   createKernelState,
+  ID_STRIDE,
   type Entity,
   type InMessage,
   type KernelState,
   type OutMessage,
 } from './state';
+import { statelessRand, type RandKey, type RandStream } from './rand';
+import {
+  PATCH_REMOVE,
+  entityRndStream,
+  type EntityPatch,
+  type EntityTaskFn,
+  type EntityView,
+  type ParallelExecutor,
+} from './parallel';
+import { hashValue } from './hash';
+
+export { statelessRand };
+export type { RandKey, RandStream };
+
+/** 引擎保留的跨 shard 消息 kind：实体 handoff（data = HandoffPacket）。用户 onMessage 不许占用 */
+export const HANDOFF_KIND = '__handoff';
+
+/** 实体 handoff 包：实体本体（保留原 id）+ 各模块 handoffOut 打的包（模块 id → 数据） */
+export interface HandoffPacket {
+  entity: Entity;
+  modules: Record<string, unknown>;
+}
+
+/** 系统读写声明：资源名字符串（约定 'entity:<kind>' 表示某类实体，'slice:<key>' 表示模块 slice） */
+export interface SystemAccess {
+  reads?: readonly string[];
+  writes?: readonly string[];
+}
 
 /** 系统：逻辑执行的最小单位。update 每 tick 调一次（按 after 拓扑序）。 */
 export interface SystemDef {
   id: string;
   /** 必须在这些系统之后执行（依赖边）。首次 tick 才解析 → 可以跨模块按 id 声明。 */
   after?: readonly string[];
-  update?: (k: Kernel, dt: number) => void;
+  /** 可以是异步（返回 Promise）：用 k.tickAsync(dt) / Cluster.tickAsync(dt) 驱动；同步 k.tick() 遇到异步系统会抛错 */
+  update?: (k: Kernel, dt: number) => void | Promise<void>;
+  /** 声明本系统读写的资源；只有声明了 access 的系统才允许标 parallel */
+  access?: SystemAccess;
+  /** true = 可与相邻 parallel 系统并发执行（Promise.all）：要求 access 声明的写集与同批其它系统读写不相交，否则另起一批串行 */
+  parallel?: boolean;
 }
 
 /** 玩法模块：一切玩法（含抽卡）的挂载单位。 */
@@ -49,20 +83,18 @@ export interface GameplayModule {
   requires?: readonly string[];
   /** 只做注册：systems / commands / api / slice。不得依赖 tick 已启动。同一模块对象可挂多个 Kernel（setup 每次重新跑） */
   setup(k: Kernel): void;
+  /** 按实体并行任务表（taskId → 纯函数）：供 k.parallelForEach 在本线程或 worker 线程池执行。必须纯：只依赖入参 */
+  parallelTasks?: Record<string, EntityTaskFn>;
+  /** 实体迁出本 shard 时，把本模块挂在该实体上的状态打包成纯 JSON（undefined = 无状态可带） */
+  handoffOut?(k: Kernel, eid: number): unknown;
+  /** 实体迁入本 shard（id 不变、已收编）后，按 handoffOut 的包恢复本模块状态 */
+  handoffIn?(k: Kernel, eid: number, data: unknown): void;
 }
 
 export type CommandHandler = (k: Kernel, args: Record<string, unknown>) => void;
 
-/** 跨 shard 消息处理函数：kind 由 onMessage 注册，msg 带 from（源 shard）/ seq（源发送序号） */
+/** 跨 shard 消息处理函数：kind 由 onMessage 注册，msg 带 from（源 shard）/ seq（源发送序号）/ 世代戳 */
 export type MessageHandler = (k: Kernel, msg: InMessage) => void;
-
-/** 无状态随机的 key：字符串或整数（整数按 32 位位模式混入，字符串按 FNV-1a） */
-export type RandKey = string | number;
-
-/** 随机流：同一 (domain, keys) 下 counter 依次 +1，只在当 tick 有效（tick 变了 = 新流） */
-export interface RandStream {
-  next(): number;
-}
 
 export interface KernelOptions {
   /** 新世界的种子（与 state 二选一） */
@@ -70,6 +102,8 @@ export interface KernelOptions {
   modules?: readonly GameplayModule[];
   /** 读档：直接给一份 KernelState（原样持有，不 clone；要隔离请用 fromSnapshot） */
   state?: KernelState;
+  /** 按实体并行的执行器（worker 线程池等）；不传 = k.parallelForEach 在本线程内联串行跑（结果逐位一致） */
+  executor?: ParallelExecutor | null;
 }
 
 export class Kernel {
@@ -78,17 +112,27 @@ export class Kernel {
   private readonly byId = new Map<number, Entity>();
   private readonly systems: SystemDef[] = [];
   private systemOrder: SystemDef[] | null = null;
+  private systemBatches: SystemDef[][] | null = null;
   private readonly commands = new Map<string, CommandHandler>();
   private readonly messageHandlers = new Map<string, MessageHandler>();
   private readonly apis = new Map<string, unknown>();
   private readonly mounted: string[] = [];
+  private readonly modulesById = new Map<string, GameplayModule>();
+  private readonly parallelTasks = new Map<string, EntityTaskFn>();
+  private readonly executor: ParallelExecutor | null;
 
   private constructor(opts: KernelOptions) {
+    this.executor = opts.executor ?? null;
     this.state = opts.state ?? createKernelState(opts.seed ?? 1);
     for (const e of this.state.entities) this.byId.set(e.id, e);
     for (const mod of sortModules(opts.modules ?? [])) {
       mod.setup(this);
       this.mounted.push(mod.id);
+      this.modulesById.set(mod.id, mod);
+      for (const [taskId, fn] of Object.entries(mod.parallelTasks ?? {})) {
+        if (this.parallelTasks.has(taskId)) throw new Error(`并行任务重复：${taskId}`);
+        this.parallelTasks.set(taskId, fn);
+      }
     }
   }
 
@@ -105,6 +149,11 @@ export class Kernel {
   /** 存档：JSON 往返（顺带证明 state 里没有函数/Map 之类不可序列化的东西） */
   snapshot(): KernelState {
     return JSON.parse(JSON.stringify(this.state)) as KernelState;
+  }
+
+  /** 状态指纹（规范化 JSON → hashValue）：副本对账 / 回放校验用；同 state 必同指纹，与对象 key 插入序无关 */
+  stateHash(): string {
+    return hashValue(this.state);
   }
 
   // ================= 模块与模块间 API =================
@@ -130,9 +179,17 @@ export class Kernel {
 
   // ================= 实体 =================
 
-  /** 生成实体：id 由引擎分配（永远覆盖 fields 里的同名字段），kind 由调用方定 */
+  /**
+   * 生成实体：id 由引擎在本 shard 的 id 段 [idBase, idBase+ID_STRIDE) 内分配（跳过已被 adopt 占用的号；
+   * 永远覆盖 fields 里的同名字段），kind 由调用方定。段耗尽 → 响亮抛错。
+   */
   spawn(kind: string, fields: Record<string, unknown> = {}): Entity {
-    const entity: Entity = { ...fields, id: this.state.nextId++, kind };
+    const blockEnd = this.state.idBase + ID_STRIDE;
+    let id = this.state.nextId;
+    while (this.byId.has(id)) id++;
+    if (id >= blockEnd) throw new Error(`shard 实体 id 段耗尽（idBase=${this.state.idBase}）`);
+    this.state.nextId = id + 1;
+    const entity: Entity = { ...fields, id, kind };
     this.state.entities.push(entity);
     this.byId.set(entity.id, entity);
     return entity;
@@ -156,6 +213,53 @@ export class Kernel {
     return kind === undefined ? this.state.entities : this.state.entities.filter((e) => e.kind === kind);
   }
 
+  /**
+   * 收编一个带既有 id 的实体（跨 shard handoff 用）：id/kind 校验、id 冲突 → 响亮抛错。
+   * 只有 id 落在本 shard 自己的 id 段（[idBase, idBase+ID_STRIDE)）才把 nextId 前移（id + 1）；
+   * 别的 shard 迁来的 id 不动本 shard 的分配游标 —— 各 shard 的 id 段互不相交，永不撞号。
+   */
+  adopt(raw: Entity): Entity {
+    if (!raw || typeof raw !== 'object') throw new Error('adopt 需要实体对象');
+    const { id, kind, ...fields } = raw;
+    if (!Number.isInteger(id) || id <= 0) throw new Error(`adopt 实体 id 非法：${String(id)}`);
+    if (typeof kind !== 'string' || kind === '') throw new Error(`adopt 实体 kind 非法：${String(kind)}`);
+    if (this.byId.has(id)) throw new Error(`adopt 实体 id 冲突：${id}`);
+    const entity: Entity = { ...fields, id, kind };
+    this.state.entities.push(entity);
+    this.byId.set(id, entity);
+    const inOwnBlock = id >= this.state.idBase && id < this.state.idBase + ID_STRIDE;
+    if (inOwnBlock && id >= this.state.nextId) this.state.nextId = id + 1;
+    return entity;
+  }
+
+  /**
+   * 实体迁出（handoff 第一步）：逐模块调 handoffOut 打包 → 从本 shard despawn → 返回 HandoffPacket。
+   * 实体不存在返回 null。包是纯 JSON（模块状态 + 实体字段），由 Cluster 经 HANDOFF_KIND 消息送到目标 shard。
+   */
+  exportEntity(eid: number): HandoffPacket | null {
+    const e = this.byId.get(eid);
+    if (!e) return null;
+    const modules: Record<string, unknown> = {};
+    for (const m of this.modulesById.values()) {
+      if (!m.handoffOut) continue;
+      const data = m.handoffOut(this, eid);
+      if (data !== undefined) modules[m.id] = data;
+    }
+    const entity = JSON.parse(JSON.stringify(e)) as Entity;
+    this.despawn(eid);
+    return { entity, modules };
+  }
+
+  /** 实体迁入（handoff 第二步）：adopt（id 不变）+ 逐模块 handoffIn 恢复状态 */
+  importEntity(packet: HandoffPacket): Entity {
+    const entity = this.adopt(packet.entity);
+    for (const [modId, data] of Object.entries(packet.modules ?? {})) {
+      const m = this.modulesById.get(modId);
+      m?.handoffIn?.(this, entity.id, data);
+    }
+    return entity;
+  }
+
   // ================= 模块持久状态岛 =================
 
   /** 取模块自己的 slice；不存在就用 init 建一份并写进 state.slices。state 随 snapshot 一起走。 */
@@ -170,6 +274,7 @@ export class Kernel {
     if (this.systems.some((s) => s.id === def.id)) throw new Error(`系统已存在：${def.id}`);
     this.systems.push(def);
     this.systemOrder = null; // 重新解析
+    this.systemBatches = null;
   }
 
   /** 系统 id（注册序，调试用） */
@@ -225,6 +330,40 @@ export class Kernel {
     return out;
   }
 
+  /**
+   * 并发批次（供 tickAsync 用）：按执行序把相邻的 parallel 系统合并成一批并发执行（Promise.all）——
+   * 前提是 access 声明的写集互不相交、且不读对方写的资源；不满足（或没标 parallel）就另起一批 → 串行。
+   * 标了 parallel 却没声明 access → 响亮抛错（声明式并行纪律）。
+   * 因为同批系统读写不相交，并发执行与串行执行的结果逐位一致。
+   */
+  resolveBatches(): SystemDef[][] {
+    if (this.systemBatches) return this.systemBatches;
+    const order = this.resolveSystems();
+    const batches: SystemDef[][] = [];
+    let cur: SystemDef[] | null = null;
+    for (const sys of order) {
+      if (!sys.parallel) {
+        cur = null;
+        batches.push([sys]);
+        continue;
+      }
+      if (!sys.access) throw new Error(`系统 ${sys.id} 标了 parallel 但没声明 access（reads/writes）`);
+      if (cur && cur.every((s) => accessCompatible(s.access!, sys.access!))) {
+        cur.push(sys);
+      } else {
+        cur = [sys];
+        batches.push(cur);
+      }
+    }
+    this.systemBatches = batches;
+    return batches;
+  }
+
+  /** 并发批次里的系统 id（调试 / 测试用） */
+  systemBatchIds(): string[][] {
+    return this.resolveBatches().map((b) => b.map((s) => s.id));
+  }
+
   // ================= 命令 =================
 
   onCommand(type: string, handler: CommandHandler): void {
@@ -241,8 +380,8 @@ export class Kernel {
   // ================= 时钟 / 随机 / 日志 / 跨 shard 消息 =================
 
   /**
-   * 推进一 tick：先 time += dt、tick += 1、清空 inbox（消费上一 tick 路由来的跨 shard 消息），
-   * 再按解析好的系统序执行 update。
+   * 推进一 tick：先 time += dt、tick += 1、消费 inbox（上一 tick 路由来的跨 shard 消息），
+   * 再按解析好的系统序执行 update。同步版：所有系统必须同步（返回 Promise → 抛错，请改用 tickAsync）。
    * 引擎自身不执行任何玩法——旧 Sim.step 里那些「系统循环之外的硬编码」在这里没有位置。
    */
   tick(dt: number): void {
@@ -250,7 +389,84 @@ export class Kernel {
     this.state.time += dt;
     this.state.tick += 1;
     this.flushInbox();
-    for (const sys of this.resolveSystems()) sys.update?.(this, dt);
+    for (const sys of this.resolveSystems()) {
+      const r = sys.update?.(this, dt);
+      if (r && typeof (r as Promise<void>).then === 'function') {
+        throw new Error(`系统 ${sys.id} 是异步的（或被标成了 parallel）：请用 tickAsync(dt) 驱动`);
+      }
+    }
+  }
+
+  /**
+   * 异步版 tick：按 resolveBatches() 的批次跑系统——单系统批 await，多系统批（parallel + access 互不相交）
+   * Promise.all 并发；系统里的 await k.parallelForEach(...) 也会在这里被等完。
+   * 除并发批次外，时间 / tick / inbox 语义与同步 tick 完全一致。
+   */
+  async tickAsync(dt: number): Promise<void> {
+    if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt 必须是正的有限数：${dt}`);
+    this.state.time += dt;
+    this.state.tick += 1;
+    this.flushInbox();
+    for (const batch of this.resolveBatches()) {
+      if (batch.length === 1) {
+        await batch[0].update?.(this, dt);
+      } else {
+        await Promise.all(batch.map((s) => s.update?.(this, dt)));
+      }
+    }
+  }
+
+  /**
+   * 按实体并行：对 kind 的每个实体跑已注册的纯函数任务（模块 parallelTasks[taskId]），
+   * 只读实体字段拷贝 + 该实体的无状态随机流 randStream(seed, tick, domain, [eid])；
+   * 任务返回的 patch 按 eid 升序合并回实体（null = 不改；{ $remove: true } = despawn）。
+   * 配了 executor（worker 线程池）→ 发出去多核跑；没配 → 本线程内联串行跑同一任务（两者结果逐位一致）。
+   * 只能在系统 update 里用（tickAsync 驱动），返回实际应用了 patch 的实体数。
+   */
+  async parallelForEach(
+    kind: string,
+    taskId: string,
+    params?: unknown,
+    opts: { domain?: string } = {},
+  ): Promise<number> {
+    const fn = this.parallelTasks.get(taskId);
+    if (!this.executor && !fn) throw new Error(`并行任务未注册：${taskId}`);
+    const domain = opts.domain ?? taskId;
+    const targets = this.state.entities.filter((e) => e.kind === kind).sort((a, b) => a.id - b.id);
+    if (targets.length === 0) return 0;
+    const seed = this.state.seed;
+    const tick = this.state.tick;
+    const views = targets.map((e) => JSON.parse(JSON.stringify(e)) as EntityView);
+    let patches: (EntityPatch | null)[];
+    if (this.executor) {
+      patches = await this.executor.run({ taskId, seed, tick, domain, entities: views, params });
+      if (!Array.isArray(patches) || patches.length !== targets.length) {
+        throw new Error(`并行任务 ${taskId} 返回的结果数不对：期望 ${targets.length}`);
+      }
+    } else {
+      patches = [];
+      for (const v of views) patches.push(fn!(v, entityRndStream(seed, tick, domain, v.id as number), params));
+    }
+    let applied = 0;
+    for (let i = 0; i < targets.length; i++) {
+      const patch = patches[i];
+      if (!patch) continue;
+      const cur = this.byId.get(targets[i].id);
+      if (!cur) continue;
+      if (patch[PATCH_REMOVE] === true) {
+        this.despawn(cur.id);
+        applied++;
+        continue;
+      }
+      for (const [key, val] of Object.entries(patch)) {
+        if (key === 'id' || key === 'kind' || key === PATCH_REMOVE) {
+          throw new Error(`并行任务 ${taskId} 不能改实体字段：${key}`);
+        }
+        cur[key] = val;
+      }
+      applied++;
+    }
+    return applied;
   }
 
   /** 推进 seconds 秒（步数 = floor(seconds / dt)，步长 dt） */
@@ -301,6 +517,7 @@ export class Kernel {
    * handler 在 Kernel.tick 开头（time/tick 推进之后、系统之前）按 inbox 顺序被调用。
    */
   onMessage(kind: string, handler: MessageHandler): void {
+    if (kind === HANDOFF_KIND) throw new Error(`消息 kind ${HANDOFF_KIND} 是引擎保留的（实体 handoff）`);
     if (this.messageHandlers.has(kind)) throw new Error(`消息处理已存在：${kind}`);
     this.messageHandlers.set(kind, handler);
   }
@@ -314,54 +531,37 @@ export class Kernel {
     this.state.outbox.push(msg);
   }
 
-  /** 消费 state.inbox：无 handler 的 kind 静默忽略（前向兼容：老 shard 不认识新消息） */
+  /**
+   * 消费 state.inbox：HANDOFF_KIND 走内置 importEntity（实体迁入），其余按 onMessage 注册表派发；
+   * 无 handler 的 kind 静默忽略（前向兼容：老 shard 不认识新消息）。
+   */
   private flushInbox(): void {
     const inbox = this.state.inbox;
     if (inbox.length === 0) return;
     this.state.inbox = [];
     for (const msg of inbox) {
+      if (msg.kind === HANDOFF_KIND) {
+        this.importEntity(msg.data as HandoffPacket);
+        continue;
+      }
       const h = this.messageHandlers.get(msg.kind);
       if (h) h(this, msg);
     }
   }
 }
 
-/** 32 位 finalizer（murmur3 风格）：纯整数位运算 → 跨 JS 引擎逐位一致 */
-function mix32(x: number): number {
-  x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
-  x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
-  return (x ^ (x >>> 16)) >>> 0;
-}
-
-/** 字符串 → 32 位（FNV-1a） */
-function hashStr(s: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
-  return h >>> 0;
-}
-
-/**
- * 无状态随机核心：hash(seed, tick, domain, keys…, counter) → [0, 1)。
- * 全用整数位运算（不依赖 Math.sin / 平台浮点）→ 跨机器、跨 JS 引擎逐位一致，可重放。
- * 独立导出以便单测与集群外工具（回放校验、分片模拟器）直接调用。
- */
-export function statelessRand(
-  seed: number,
-  tick: number,
-  domain: string,
-  keys: readonly RandKey[],
-  counter = 0,
-): number {
-  let h = mix32((seed >>> 0) ^ 0x9e3779b9);
-  h = mix32(h ^ hashStr(domain));
-  h = mix32(h ^ Math.imul(tick | 0, 0x9e3779b1));
-  for (const key of keys) {
-    h = typeof key === 'number'
-      ? mix32(h ^ Math.imul(key | 0, 0x85ebca6b) ^ (key | 0))
-      : mix32(h ^ hashStr(key));
+/** 两个系统的 access 是否可同批并发：A 的写不与 B 的读/写相交，反之亦然（资源名字符串全等比较） */
+function accessCompatible(a: SystemAccess, b: SystemAccess): boolean {
+  const aw = new Set(a.writes ?? []);
+  const bw = new Set(b.writes ?? []);
+  for (const w of aw) {
+    if (bw.has(w)) return false;
+    if ((b.reads ?? []).includes(w)) return false;
   }
-  h = mix32(h ^ Math.imul(counter | 0, 0xc2b2ae35));
-  return (h >>> 0) / 4294967296;
+  for (const w of bw) {
+    if ((a.reads ?? []).includes(w)) return false;
+  }
+  return true;
 }
 
 /**

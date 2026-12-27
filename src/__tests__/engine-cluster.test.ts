@@ -135,8 +135,8 @@ describe('Cluster —— 跨 shard 消息', () => {
     expect(b.state.inbox).toEqual([]);
     const snap = c.snapshot();
     expect(snap.tick).toBe(4);
-    expect(snap.pending.B).toEqual([{ from: 'A', kind: 'ping', data: { n: 4 }, seq: 3 }]);
-    expect(snap.pending.A).toEqual([{ from: 'B', kind: 'pong', data: { n: 3 }, seq: 2 }]);
+    expect(snap.pending.B).toEqual([{ from: 'A', fromEpoch: 0, toEpoch: 0, kind: 'ping', data: { n: 4 }, seq: 3 }]);
+    expect(snap.pending.A).toEqual([{ from: 'B', fromEpoch: 0, toEpoch: 0, kind: 'pong', data: { n: 3 }, seq: 2 }]);
   });
 
   it('同一目标 inbox 按 (from, seq) 排序，与 shard 注册/执行顺序无关', () => {

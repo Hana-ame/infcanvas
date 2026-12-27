@@ -2,31 +2,35 @@
  * engine/cluster.ts —— 多 shard 协同的最小 Cluster（进程内 harness；同一套语义可换传输走真分布式）。
  *
  * 模型：
- *  - 一个 shard = 一个独立的 Kernel（自己的 state / seed / rng / tick），shard 之间零共享内存。
+ *  - 一个 shard = 一个独立的 Kernel（自己的 state / seed / rng / tick / epoch），shard 之间零共享内存。
  *  - 跨 shard 只能发消息：Kernel.send(to, kind, data) → 源 state.outbox；由 Cluster 在 tick 边界路由，
- *    下一 tick 开头灌进目标 state.inbox（比 tick 边界 = barrier）。
+ *    下一 tick 开头灌进目标 state.inbox（tick 边界 = barrier）。
  *  - 一个 Cluster = 全局公共 tick（从 0 起）：把「多核并行」限制在「同一 tick 内各 shard 各跑各的」，
  *    tick 之间靠消息/命令这两个确定性的同步点衔接 → 并行执行顺序不影响结果。
  *
  * 一次 Cluster.tick(dt) 的管线（barrier 语义）：
- *   1. 灌 inbox：上个 tick 路由好的 pending 消息进目标 kernel.state.inbox（已按 (from, seq) 排序）
+ *   1. 灌 inbox：上个 tick 路由好的 pending 消息进目标 kernel.state.inbox（已按 (from, seq) 排序）；
+ *      带旧世代 toEpoch 的消息被 epoch 围栏丢弃（droppedStaleCount 计数）
  *   2. 应用命令：本 tick (T) 的命令按 seq 全序应用；target='*' 广播到所有 shard
- *   3. 各 shard 独立 kernel.tick(dt)：shard 内仍走 Kernel 的串行 after 拓扑（本轮不拆 shard 内并行）
- *   4. 路由 outbox：收各 shard 的 outbox → 进目标 shard 的 pending（dueTick = T+1），
+ *   3. 各 shard 独立 kernel.tick(dt)（异步版 tickAsync 用 kernel.tickAsync：支持 shard 内按实体并行）
+ *   4. 路由 outbox：收各 shard 的 outbox → 盖 fromEpoch / toEpoch 章 → 进目标 shard 的 pending（dueTick = T+1），
  *      每个目标 inbox 按 (from, seq) 排序；发给未知 shard → 响亮抛错
  *   5. cluster tick += 1（barrier：全部 shard 都到这才能进下一 tick）
+ *
+ * 附加能力：
+ *  - 对账：Kernel.stateHash() / Cluster.hashes() / Cluster.stateHash() / compareHashes(本地, 远端)
+ *  - 实体 handoff：Cluster.handoff(from, to, eid)（保留 id；模块用 handoffOut / handoffIn 带状态）
+ *  - 世代围栏：Cluster.resetShard(id) 把 shard 状态世代 +1，旧世代发给它的在途消息全部作废
+ *  - 续跑：snapshot() / fromSnapshot()（pending 在途消息、命令日志一并进快照）
  *
  * 确定性不变量（src/__tests__/engine-cluster.test.ts 钉住）：
  *  - shard 的创建顺序 / 执行顺序不影响结果（shard 间只靠排好序的消息通信）
  *  - 命令按 (tick, seq) 全序应用 → 命令日志是唯一权威输入
- *  - 同 seed + 同命令日志 ⇒ 同终态；snapshot/fromSnapshot 可续跑（pending 在途消息也进快照）
- *
- * 之后的真多核/分布式（不在本文件，见 docs/REWRITE_ENGINE.md §6）：
- *  - 把每个 shard 的 Kernel 搬进 worker_threads / Web Worker：本文件的「循环 shardIds」换成 postMessage + barrier；
- *  - 把 Cluster.tick 的 1/2/4 步搬到服务端 Sequencer（定序广播命令 + 路由消息），shard 可搬机器（snapshot + epoch）。
+ *  - 同 seed + 同命令日志 ⇒ 同终态；snapshot/fromSnapshot 可续跑
  */
-import { Kernel, type GameplayModule } from './kernel';
-import type { InMessage, KernelState } from './state';
+import { HANDOFF_KIND, Kernel, type GameplayModule } from './kernel';
+import { createKernelState, ID_STRIDE, type InMessage, type KernelState } from './state';
+import { hashValue } from './hash';
 
 export interface ShardSpec {
   id: string;
@@ -60,6 +64,33 @@ export interface ClusterSnapshot {
   commandLog: TickCommand[];
 }
 
+/** 对账指纹：tick + 各 shard 的 stateHash + 在途 pending 的哈希（可发网络上比较，不必传全量 state） */
+export interface ClusterHashes {
+  tick: number;
+  shards: Record<string, string>;
+  pending: string;
+}
+
+/** 对账结果：ok = 逐项一致；diffs = 不一致的项（人读字符串） */
+export interface ClusterReconcile {
+  ok: boolean;
+  diffs: string[];
+}
+
+/** 比较两份 ClusterHashes：不一致项逐条列出（'tick' / 'shard <id>' / 'pending'） */
+export function compareHashes(local: ClusterHashes, remote: ClusterHashes): ClusterReconcile {
+  const diffs: string[] = [];
+  if (local.tick !== remote.tick) diffs.push(`tick: ${local.tick} ≠ ${remote.tick}`);
+  const ids = [...new Set([...Object.keys(local.shards), ...Object.keys(remote.shards)])].sort();
+  for (const id of ids) {
+    if (local.shards[id] !== remote.shards[id]) {
+      diffs.push(`shard ${id}: ${local.shards[id] ?? '∅'} ≠ ${remote.shards[id] ?? '∅'}`);
+    }
+  }
+  if (local.pending !== remote.pending) diffs.push(`pending: ${local.pending} ≠ ${remote.pending}`);
+  return { ok: diffs.length === 0, diffs };
+}
+
 /** shard 子种子：hash(cluster seed, shard id) —— 与 shard 创建顺序无关 */
 export function deriveShardSeed(seed: number, shardId: string): number {
   let h = 0x811c9dc5 ^ (seed >>> 0);
@@ -72,6 +103,16 @@ function clone<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T;
 }
 
+/**
+ * 给 shard 分配互不相交的实体 id 段：rank = shardIds（字典序）里的序号 → idBase = 1 + rank × ID_STRIDE。
+ * 同一 Cluster 里任意两个 shard 的实体 id 全局唯一 → handoff 保留 id 不撞号。
+ */
+function applyIdBlock(k: Kernel, rank: number): void {
+  const base = 1 + rank * ID_STRIDE;
+  k.state.idBase = base;
+  k.state.nextId = base;
+}
+
 function compareInbox(a: InMessage, b: InMessage): number {
   if (a.from !== b.from) return a.from < b.from ? -1 : 1;
   return a.seq - b.seq;
@@ -82,6 +123,7 @@ export class Cluster {
   /** 全部 shard id（按 id 字典序固定：与 shards 传入顺序无关） */
   readonly shardIds: readonly string[];
   private readonly kernels = new Map<string, Kernel>();
+  private readonly specs = new Map<string, ShardSpec>();
   /** 已路由、待下个 tick 起点灌进 inbox（每个 shard 的数组按 (from, seq) 排好序） */
   private readonly pending = new Map<string, InMessage[]>();
   /** 未到 tick 的命令（按 (tick, seq) 排序） */
@@ -89,6 +131,7 @@ export class Cluster {
   /** 已应用命令日志（append-only） */
   private readonly commandLog: TickCommand[] = [];
   private _tick = 0;
+  private _droppedStale = 0;
 
   private constructor(opts: ClusterOptions) {
     this.seed = opts.seed >>> 0;
@@ -97,8 +140,11 @@ export class Cluster {
     this.shardIds = [...ids].sort();
     for (const spec of opts.shards) {
       const seed = spec.seed ?? deriveShardSeed(this.seed, spec.id);
-      this.kernels.set(spec.id, Kernel.create({ seed, modules: spec.modules }));
+      const k = Kernel.create({ seed, modules: spec.modules });
+      applyIdBlock(k, this.shardIds.indexOf(spec.id));
+      this.kernels.set(spec.id, k);
       this.pending.set(spec.id, []);
+      this.specs.set(spec.id, spec);
     }
   }
 
@@ -126,10 +172,25 @@ export class Cluster {
     return this._tick;
   }
 
+  /** 已应用命令日志（只读视图；append-only，= 权威输入的完整历史，可拿去另起一个 Cluster 重放） */
+  appliedCommands(): readonly TickCommand[] {
+    return this.commandLog;
+  }
+
+  /** 被 epoch 围栏丢弃的过期消息条数（resetShard 作废的 + 投递时世代不匹配的） */
+  get droppedStaleCount(): number {
+    return this._droppedStale;
+  }
+
   kernel(id: string): Kernel {
     const k = this.kernels.get(id);
     if (!k) throw new Error(`未知 shard：${id}`);
     return k;
+  }
+
+  /** shard 当前状态世代（= kernel.state.epoch） */
+  epochOf(id: string): number {
+    return this.kernel(id).state.epoch;
   }
 
   /**
@@ -144,55 +205,80 @@ export class Cluster {
     this.queue.sort((a, b) => a.tick - b.tick || a.seq - b.seq);
   }
 
-  /** 推进一个全局 tick（barrier）：见文件头 5 步管线 */
+  /** 推进一个全局 tick（barrier）：见文件头管线（同步版：系统必须同步） */
   tick(dt: number): void {
     if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt 必须是正的有限数：${dt}`);
     const T = this._tick;
-
-    // 1) 上个 tick 路由来的消息灌进 inbox
-    for (const id of this.shardIds) {
-      const k = this.kernels.get(id)!;
-      const inbox = this.pending.get(id)!;
-      if (inbox.length > 0) {
-        k.state.inbox.push(...inbox);
-        this.pending.set(id, []);
-      }
-    }
-
-    // 2) 本 tick 命令按 seq 全序应用（commands[0] 永远是最早的未应用命令）
-    while (this.queue.length > 0 && this.queue[0].tick <= T) {
-      const cmd = this.queue.shift()!;
-      if (cmd.tick < T) throw new Error(`命令 tick ${cmd.tick} 已过期（当前 ${T}）`);
-      if (cmd.target === '*') {
-        for (const id of this.shardIds) this.kernels.get(id)!.command(cmd.type, cmd.args ?? {});
-      } else {
-        this.kernel(cmd.target).command(cmd.type, cmd.args ?? {});
-      }
-      this.commandLog.push(cmd);
-    }
-
-    // 3) 各 shard 独立推进（执行顺序任意：这是「多核并行」的落点）
+    this.deliverInbox();
+    this.applyCommands(T);
     for (const id of this.shardIds) this.kernels.get(id)!.tick(dt);
+    this.routeOutboxes();
+    this._tick = T + 1; // barrier：全体 shard 都完成本 tick 才进入下一 tick
+  }
 
-    // 4) 收 outbox → 路由到目标 pending（dueTick = T+1），目标 inbox 按 (from, seq) 排序
-    for (const id of this.shardIds) {
-      const k = this.kernels.get(id)!;
-      if (k.state.outbox.length === 0) continue;
-      const out = k.state.outbox;
-      k.state.outbox = [];
-      for (const m of out) {
-        const target = this.pending.get(m.to);
-        if (!target) throw new Error(`shard ${id} 发给未知 shard：${m.to}`);
-        target.push({ from: id, kind: m.kind, data: m.data, seq: m.seq });
-      }
-    }
-    for (const id of this.shardIds) {
-      const arr = this.pending.get(id)!;
-      if (arr.length > 1) arr.sort(compareInbox);
-    }
-
-    // 5) barrier：全体 shard 都完成本 tick 才进入下一 tick
+  /** 异步版 tick（管线同 tick；各 shard 用 kernel.tickAsync，支持异步系统 / parallelForEach） */
+  async tickAsync(dt: number): Promise<void> {
+    if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt 必须是正的有限数：${dt}`);
+    const T = this._tick;
+    this.deliverInbox();
+    this.applyCommands(T);
+    for (const id of this.shardIds) await this.kernels.get(id)!.tickAsync(dt);
+    this.routeOutboxes();
     this._tick = T + 1;
+  }
+
+  /**
+   * 实体 handoff：把实体从 from shard 迁到 to shard（id 不变、模块状态随包）。
+   * 立刻生效于源 shard（摘除 + 逐模块 handoffOut 打包），消息直接路由进目标 pending（带源 shard 的 seq 序号），
+   * 目标 shard 在下一 tick 开头收编（HANDOFF_KIND → importEntity）。失败（没有实体 / 源=目标 / 未知目标）抛错且不动源状态。
+   */
+  handoff(from: string, to: string, eid: number): void {
+    const src = this.kernel(from);
+    this.kernel(to); // 目标必须存在：响亮抛错
+    if (from === to) throw new Error(`handoff 源与目标相同：${from}`);
+    const packet = src.exportEntity(eid);
+    if (!packet) throw new Error(`shard ${from} 没有实体 ${eid}`);
+    const target = this.pending.get(to)!;
+    const toEpoch = this.epochOf(to);
+    target.push({ from, fromEpoch: src.state.epoch, toEpoch, kind: HANDOFF_KIND, data: packet, seq: src.state.outSeq++ });
+    if (target.length > 1) target.sort(compareInbox);
+  }
+
+  /**
+   * 重置 shard（搬机器 / 崩溃重载 / 换世界）：epoch +1，旧世代路由给它的在途消息全部作废。
+   * 不给 state = 用 seed 重新开一局（缺省子种子不变）；给 state = 从这份状态续跑（epoch 仍 +1）。
+   */
+  resetShard(id: string, opts: { seed?: number; state?: KernelState } = {}): Kernel {
+    const old = this.kernel(id);
+    const nextEpoch = old.state.epoch + 1;
+    const base = opts.state
+      ? clone(opts.state)
+      : createKernelState(opts.seed ?? deriveShardSeed(this.seed, id));
+    base.epoch = nextEpoch;
+    const spec = this.specs.get(id)!;
+    const k = Kernel.create({ state: base, modules: spec.modules });
+    if (!opts.state) applyIdBlock(k, this.shardIds.indexOf(id));
+    this.kernels.set(id, k);
+    this._droppedStale += this.pending.get(id)!.length;
+    this.pending.set(id, []);
+    return k;
+  }
+
+  // ================= 对账指纹 =================
+
+  hashes(): ClusterHashes {
+    const shards: Record<string, string> = {};
+    const pending: Record<string, InMessage[]> = {};
+    for (const id of this.shardIds) {
+      shards[id] = this.kernels.get(id)!.stateHash();
+      pending[id] = this.pending.get(id)!;
+    }
+    return { tick: this._tick, shards, pending: hashValue(pending) };
+  }
+
+  /** 全集群指纹：hash(tick, 各 shard stateHash, pending 哈希) */
+  stateHash(): string {
+    return hashValue(this.hashes());
   }
 
   snapshot(): ClusterSnapshot {
@@ -203,5 +289,59 @@ export class Cluster {
       pending[id] = clone(this.pending.get(id)!);
     }
     return { seed: this.seed, tick: this._tick, shards, pending, commandLog: clone(this.commandLog) };
+  }
+
+  // ================= 管线分段（tick / tickAsync 共用） =================
+
+  /** 1) pending → inbox；toEpoch 与目标当前 epoch 不符的消息丢弃（围栏） */
+  private deliverInbox(): void {
+    for (const id of this.shardIds) {
+      const k = this.kernels.get(id)!;
+      const inbox = this.pending.get(id)!;
+      if (inbox.length === 0) continue;
+      this.pending.set(id, []);
+      for (const m of inbox) {
+        if (m.toEpoch !== k.state.epoch) {
+          this._droppedStale++;
+          continue;
+        }
+        k.state.inbox.push(m);
+      }
+    }
+  }
+
+  /** 2) 本 tick 命令按 seq 全序应用（queue[0] 永远是最早的未应用命令） */
+  private applyCommands(T: number): void {
+    while (this.queue.length > 0 && this.queue[0].tick <= T) {
+      const cmd = this.queue.shift()!;
+      if (cmd.tick < T) throw new Error(`命令 tick ${cmd.tick} 已过期（当前 ${T}）`);
+      if (cmd.target === '*') {
+        for (const id of this.shardIds) this.kernels.get(id)!.command(cmd.type, cmd.args ?? {});
+      } else {
+        this.kernel(cmd.target).command(cmd.type, cmd.args ?? {});
+      }
+      this.commandLog.push(cmd);
+    }
+  }
+
+  /** 4) 收 outbox → 盖世代章 → 路由到目标 pending，目标 inbox 按 (from, seq) 排序 */
+  private routeOutboxes(): void {
+    for (const id of this.shardIds) {
+      const k = this.kernels.get(id)!;
+      if (k.state.outbox.length === 0) continue;
+      const out = k.state.outbox;
+      k.state.outbox = [];
+      const fromEpoch = k.state.epoch;
+      for (const m of out) {
+        const target = this.pending.get(m.to);
+        if (!target) throw new Error(`shard ${id} 发给未知 shard：${m.to}`);
+        const toEpoch = this.kernels.get(m.to)!.state.epoch;
+        target.push({ from: id, fromEpoch, toEpoch, kind: m.kind, data: m.data, seq: m.seq });
+      }
+    }
+    for (const id of this.shardIds) {
+      const arr = this.pending.get(id)!;
+      if (arr.length > 1) arr.sort(compareInbox);
+    }
   }
 }

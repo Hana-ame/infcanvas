@@ -3,17 +3,36 @@
  *
  * 玩法模块（src/gameplays/**）只允许从 '../../engine' import，不许摸 '../sim' / '../mods'。
  */
-export { Kernel, statelessRand } from './kernel';
+export { Kernel, HANDOFF_KIND, statelessRand } from './kernel';
 export type {
   SystemDef,
+  SystemAccess,
   GameplayModule,
   CommandHandler,
   KernelOptions,
   MessageHandler,
+  HandoffPacket,
   RandKey,
   RandStream,
 } from './kernel';
-export { createKernelState } from './state';
+export { randStream } from './rand';
+export { stableStringify, hashValue } from './hash';
+export { PATCH_REMOVE, entityRndStream } from './parallel';
+export type {
+  EntityView,
+  EntityPatch,
+  EntityTaskFn,
+  ParallelRunRequest,
+  ParallelExecutor,
+} from './parallel';
+export { createKernelState, ID_STRIDE } from './state';
 export type { Entity, KernelState, LogEvent, InMessage, OutMessage } from './state';
-export { Cluster, deriveShardSeed } from './cluster';
-export type { ShardSpec, ClusterOptions, TickCommand, ClusterSnapshot } from './cluster';
+export { Cluster, deriveShardSeed, compareHashes } from './cluster';
+export type {
+  ShardSpec,
+  ClusterOptions,
+  TickCommand,
+  ClusterSnapshot,
+  ClusterHashes,
+  ClusterReconcile,
+} from './cluster';

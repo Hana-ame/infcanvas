@@ -27,6 +27,10 @@ export interface LogEvent {
 /** 跨 shard 消息（inbox 条目）：from = 源 shard id；seq = 源 shard 的发送序号（Cluster 按 (from, seq) 排序投递） */
 export interface InMessage {
   from: string;
+  /** 发送方发这条消息时的状态世代（state.epoch） */
+  fromEpoch: number;
+  /** 目标 shard 的世代（路由时盖章）：目标被 reset（epoch 变了）后，带旧 toEpoch 的消息在投递时被丢弃（epoch 围栏） */
+  toEpoch: number;
   kind: string;
   data: unknown;
   seq: number;
@@ -40,9 +44,16 @@ export interface OutMessage {
   seq: number;
 }
 
+/** 实体 id 段长：Cluster 里 shard 按 rank 分到 [1 + rank×ID_STRIDE, ...) 互不相交的 id 段 → 实体 id 全局唯一（handoff 不撞号） */
+export const ID_STRIDE = 1_000_000;
+
 export interface KernelState {
   /** 世界种子（只读输入）：k.rand 的无状态随机以它为盐，随档 */
   seed: number;
+  /** 本 shard 的实体 id 段起点（单 Kernel 默认 1；Cluster 按 shard rank 分配 1 + rank×ID_STRIDE） */
+  idBase: number;
+  /** 状态世代（整数，从 0 起）：Cluster.resetShard 会 +1；epoch 围栏用它丢弃旧世代的消息 */
+  epoch: number;
   /** 已完成的 tick 数（整数；Kernel.tick 里 +1，先于系统执行）。k.rand 用时取它做域分隔 */
   tick: number;
   /** 模拟时钟（秒）：只由 Kernel.tick 推进（先推进时间，再跑系统） */
@@ -69,6 +80,8 @@ export interface KernelState {
 export function createKernelState(seed = 1): KernelState {
   return {
     seed: seed >>> 0,
+    idBase: 1,
+    epoch: 0,
     tick: 0,
     time: 0,
     rng: seed >>> 0,
