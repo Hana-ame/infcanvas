@@ -17,6 +17,7 @@ import { createGatheringModule } from '../gameplays/gathering';
 import { createNeedsModule, getNeeds, type NeedsValues } from '../gameplays/needs';
 import { createPawnModule, getPawn } from '../gameplays/pawn';
 import { createStockpileModule, getStockpile } from '../gameplays/stockpile';
+import { createTowerDefenseModule, getTowerDefense } from '../gameplays/tower-defense';
 import { createWorldModule, getWorld } from '../gameplays/world';
 
 describe('engine 插件原语', () => {
@@ -68,7 +69,7 @@ describe('engine 插件原语', () => {
   });
 });
 
-describe('六个玩法插件：requires 为空、可单独挂、可乱序叠', () => {
+describe('七个玩法插件（含非 RimWorld 流派塔防）：requires 为空、可单独挂、可乱序叠', () => {
   const factories: Array<[string, () => GameplayModule]> = [
     ['card-draw', () => createCardDrawModule()],
     ['pawn', () => createPawnModule()],
@@ -76,6 +77,7 @@ describe('六个玩法插件：requires 为空、可单独挂、可乱序叠', (
     ['world', () => createWorldModule()],
     ['needs', () => createNeedsModule()],
     ['gathering', () => createGatheringModule()],
+    ['tower-defense', () => createTowerDefenseModule()],
   ];
 
   it('每个玩法模块都不断言 requires 别的玩法（requires 为空）', () => {
@@ -117,6 +119,12 @@ describe('六个玩法插件：requires 为空、可单独挂、可乱序叠', (
     const kGather = Kernel.create({ seed: 1, modules: [createGatheringModule()] });
     expect(kGather.extensions(CARD_POINT.cards)).toHaveLength(2);
     await kGather.tickAsync(1);
+
+    // tower-defense 单独（非 RimWorld 流派）：到点自己开波，不依赖任何殖民地插件
+    const kTd = Kernel.create({ seed: 1, modules: [createTowerDefenseModule({ firstWaveDelay: 1 })] });
+    kTd.tick(1);
+    expect(getTowerDefense(kTd).state().wave).toBe(1);
+    expect(getTowerDefense(kTd).enemies().length).toBeGreaterThan(0);
   });
 
   it('任意子集 / 乱序堆叠都能装配推进（提供方缺失时消费方降级不抛错）', async () => {
@@ -180,6 +188,22 @@ describe('六个玩法插件：requires 为空、可单独挂、可乱序叠', (
     getPawn(k4).spawnPawn();
     await k4.tickAsync(1);
     expect(k4.extensions(CARD_POINT.cards)).toHaveLength(2);
+
+    // 5) 殖民地六件套 + 非 RimWorld 流派塔防同一台引擎里叠着跑：互不干扰、都能推进
+    const k5 = order([
+      createCardDrawModule(),
+      createTowerDefenseModule({ firstWaveDelay: 1, waveInterval: 100 }),
+      createPawnModule(),
+      createNeedsModule(),
+      createStockpileModule(),
+      createWorldModule(),
+      createGatheringModule(),
+    ]);
+    const p5 = getPawn(k5).spawnPawn();
+    await k5.tickAsync(1);
+    expect(getCardDraw(k5).actor(p5.id)).toBeDefined(); // 殖民地棋子照常抽卡
+    expect(getTowerDefense(k5).state().wave).toBe(1); // 塔防照常开波
+    expect(getTowerDefense(k5).enemies().length).toBeGreaterThan(0);
   });
 
   it('finishCard 契约助手：card-draw 挂了就结束当前卡，没挂 = 无操作', async () => {
