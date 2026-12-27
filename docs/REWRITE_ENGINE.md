@@ -364,7 +364,7 @@ c.replica.stateHash(); c.lastServerFrame; c.close();
 
 1. `WorkerCluster` 补 `resetShard` / epoch（目前 epoch 恒 0；`shard-worker.ts` 已有 `loadState`，`WorkerCluster` 暴露出来 + 传 epoch 递增即可）。`RemoteCluster` 同理（协议已有 `loadState`）。
 2. ~~Sequencer 接 `WorkerCluster`~~ ✅ 已做（§6.11：`workerShards` 线程后端 + `remoteShards` 独立进程后端）。剩：多机版 Sequencer 的持久化 commandLog / 鉴权 / 心跳；shard-server 的 TLS 与重连。
-3. 旧 `src/sim` 玩法逐模块迁到 `GameplayModule`（`pawn` → `needs` → `gathering` → `building` → …）；`needs` 适合当第一个 `parallelForEach` 真实用户。
+3. 旧 `src/sim` 玩法逐模块迁到 `GameplayModule`（`pawn` → ~~`needs`~~ ✅ 已做（§6.12）→ `gathering` → `building` → …）；~~`needs` 适合当第一个 `parallelForEach` 真实用户~~ ✅ 已是（§6.12）。
 4. 行为验收：旧 `golden.test.ts` / `survival-loop.test.ts` 黑盒基线在新引擎等价 transcript 后换血；最后删旧 `src/sim` / `src/mods`。
 
 ### 6.11 分布式演算服务器：独立进程 shard（TCP）+ Sequencer 三后端（2026-12-27 追加）
@@ -399,3 +399,21 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 **测试（`engine-distributed-server.test.ts` 3 例钉住）**：① 两个 shard 的 PID 互不相同且 ≠ 测试主进程；`RemoteCluster` 与进程内 `Cluster` 逐 tick `compareHashes` 全等、终态 `snapshot()` 全等、`appliedCommands()` 全等、handoff 一致；② `Sequencer` 用 `remoteShards`：WebSocket 定序 / 广播帧 / 副本逐帧比对一致 / 未知 shard 拒绝 / 掉线重连快照追平；③ `Sequencer` 用 `workerShards` + `autoTick`：客户端自动追帧每帧一致。
 
 **踩坑**：vitest 的 SSR 转换里 `import.meta.resolve` 不存在（`__vite_ssr_import_meta__.resolve is not a function`）→ `shard-process.ts` 改用 `createRequire(import.meta.url).resolve('tsx/package.json')` 推出 `node_modules/tsx/dist/loader.mjs` 的 file URL 传给子进程 `--import`（解析不到才回退裸包名 `tsx`）。
+
+### 6.12 第一批真实玩法迁移：needs（2026-12-27 追加，单权威单线程基线）
+
+**范围**：把旧 `src/mods/packs/needs.ts` 的第一块迁成 v4 的 `GameplayModule` —— `src/gameplays/needs/index.ts`（`createNeedsModule` / `getNeeds`；`id: 'needs'`，`requires: ['card-draw']`）。这轮不碰服务器/分布式（`src/server/**`、`src/engine/**` 零改动）→ 在进程内单权威（`Kernel` / `Cluster.tickAsync`）先跑通，合并分布式后端后直接按 shard 装配（`worker-entry.ts` 已备好 modulesEntry）。
+
+**做什么**：
+- 需求四维 `pawn.needs = { food, rest, mood, san }`（0..100，随实体走 → handoff 自动带走）；默认初始 `{90, 90, 70, 90}`（旧 `sim.ts:141`）、衰减 `0.15 / 0.15 / 0.05 / 0.03` 每秒（旧 tuning 同数）、下限 clamp 0。
+- **`needs.decay.sys`（parallel + access）**：`parallel: true`，`access: { reads: ['entity:pawn'], writes: ['entity:pawn'] }`，`await k.parallelForEach('pawn', 'needs.decay', { dt, rates }, { domain: 'needs.decay' })`；纯函数 `parallelTasks['needs.decay'] = needsDecayTask`（只读实体视图 + params 里的 dt/rates，不用随机流）→ 不配 executor 内联串行、配 `NodeParallelExecutor` worker 线程池，两条路径逐位一致。**注意**：装了 needs 后内核有 async 系统 → 必须 `tickAsync(dt)`（同步 `tick()` 会抛错提示 tickAsync），`Cluster.tickAsync` 同理；批次划分 `[['card-draw.behavior'], ['needs.decay.sys']]`。
+- **种子卡**（注册进 card-draw；旧 4 条权重钩子逐条照搬）：`wander`（闲逛 weight 3 / 3s，心情 +0.5/s）、`eat`（吃东西 weight 8；condition `food<95 && stock.food>0`；action 扣 1 份库存 → food +40、mood +2 → `cd.finish(actor.id)` 即时收工、下一 tick 重抽）、`sleep`（睡觉 weight 6 / 10s；condition `rest<70`；action rest +3/s（旧 sleepRestWild）；rest ≥ 98 自动 finish）。
+- **card-draw 补一个 `finish(actorId)`**（旧 sim 的 `finishCard`）：结束当前卡（`onEnd('finished')`，`CardEndReason` 加 `'finished'`），`busyUntil = 当前时刻` → 下一 tick 重抽（用于 eat 这种「一口就完事」的即时卡）。
+- **权重钩子**：food<45 → eat ×4 / gather ×2.5（<55 → ×1.8 / ×1.4）；rest<35 → rest ×5（<50 → ×2）；mood<70 → wander ×1.5 / social ×2；san<40 → fight ×0.5 / rest ×1.5。需求只推权重、不是强规则（抽不到就继续饿）——与旧包同原则。
+- **库存**：本模块 slice `needs` = `{ food }`（`api.addFood / food`；旧 `ctx.stockpile.food` 的 v4 落点）。多 shard 时库存归单个 shard；跨 shard 调拨/烹饪/狩猎（meal/meat）等 cooking/hunting 迁入后再接。
+- **命令** `spawnPawn`（`args: { name?, needs? }`）→ 生成 `pawn` + `enroll`，供 Cluster/Sequencer 的 `TickCommand` 用；api：`spawnPawn / needsOf / setNeeds / addFood / food`。
+- **未迁（注明）**：旧 needs 里靠地图/寻路/火堆的「睡觉磁铁找火」「闲逛随机走格」—— v4 还没有 world/pawn-move/building 模块，先原地睡 + 只回心情；等 building/world 迁入后按旧磁铁范式接回。旧 `needs.ts` 三种食物（熟食/肉/生食）同。
+
+**文件**：新增 `src/gameplays/needs/index.ts`、`src/gameplays/needs/worker-entry.ts`（worker/modulesEntry 入口：`[createCardDrawModule(), createNeedsModule(cfg?.needs)]`）、`src/__tests__/needs-gameplay.test.ts`（10 用例）；改 `src/gameplays/card-draw/index.ts`（`finish` + `'finished'`）。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **76 files / 723 passed**（新增 needs 10 例；needs-gameplay 10、card-draw 12、engine-core 9 单跑全绿）。用例点名：衰减数值 / clamp 0 / 同步 tick 抛 tickAsync / batch 划分 / 权重乘数阈值（含探针卡 gather·social·fight）/ 无库存 eat 进不了候选 / eat 即时卡 finish 后重抽 / sleep 睡饱即醒 / 两次独立跑 hash 全等 / 快照续跑 ≡ 直跑 / NodeParallelExecutor 与内联 stateHash·snapshot 全等 / Cluster 命令 spawnPawn + handoff 保留 needs 与抽卡账本 + 快照续跑一致。

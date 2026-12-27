@@ -67,7 +67,7 @@ export type CardWeightHook = (actor: Entity, card: CardDef, k: Kernel) => number
  */
 export type CardBeforeCommitHook = (actor: Entity, card: CardDef, k: Kernel) => boolean;
 
-export type CardEndReason = 'expired' | 'replaced' | 'unenroll' | 'vetoed';
+export type CardEndReason = 'expired' | 'replaced' | 'unenroll' | 'vetoed' | 'finished';
 export type CardEndHook = (actor: Entity, card: CardDef, reason: CardEndReason, k: Kernel) => void;
 
 /** 抽卡闸：任一返回 false → 本 tick 不抽（也不结束旧卡）。用于「被玩家命令接管」之类 */
@@ -102,6 +102,11 @@ export interface CardDrawApi {
   cardWeight(actorId: number, cardId: string): number;
   /** 调试/测试口：强制一张卡（对旧卡发 onEnd('replaced')，走同一份 beforeCommit 闸与 commit） */
   forceCard(actorId: number, cardId: string): boolean;
+  /**
+   * 提前结束当前卡（旧 sim 的 finishCard；「吃一口就完事」这类即时卡用）：
+   * 对旧卡发 onEnd('finished')，busyUntil 拨到当前时刻 → 下一 tick 立刻重抽。当前无卡返回 false。
+   */
+  finish(actorId: number): boolean;
   /** 只跑「候选 + 权重 + 轮盘」：不 commit、不调钩子、不写熟练度。无候选返回 null */
   draw(actorId: number): CardDef | null;
 }
@@ -312,6 +317,14 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
             return false;
           }
           commit(a, card);
+          return true;
+        },
+        finish(actorId: number): boolean {
+          const actor = k.entity(actorId);
+          const a = state.actors[actorId];
+          if (!actor || !a || a.cardId === null) return false;
+          endCurrent(actor, a, 'finished');
+          a.busyUntil = k.state.time; // 下一 tick：now >= busyUntil → 重抽
           return true;
         },
         draw: (actorId) => {
