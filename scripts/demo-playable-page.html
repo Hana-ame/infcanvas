@@ -82,7 +82,6 @@
     <span class="muted" id="wsurl"></span>
     <span class="pill" id="tick">回合 —</span>
     <span class="pill" id="sync">对账 —</span>
-    <span class="muted" id="hash"></span>
     <span class="muted" id="ackline"></span>
   </div>
 </header>
@@ -91,7 +90,7 @@
 </main>
 <footer>
   <p class="footnote">
-    怎么算的：服务器每个回合（1 秒游戏时间）算完发一帧，帧里带着「这个回合用了哪些操作 + 各分区校验码」；浏览器把命令喂给本地副本、照着同一份引擎代码再算一遍，两边 16 位校验码一样才对得上（绿色 ✓）。服务器只定序、路由、广播，世界是真的在各自的线程里算的；页面里那些数字、卡、存粮都来自本地副本逐帧对账后的结果。
+    怎么算的：服务器每个回合（1 秒游戏时间）算完发一帧，帧里带着「这个回合用了哪些操作」；浏览器把命令喂给本地副本、照着同一份引擎代码再算一遍，两边各算出的结果逐帧比对，完全一致才会显示绿色 ✓（后台用校验码比对，页面上不摆那串跟玩法无关的码）。服务器只定序、路由、广播，世界是真的在各自的线程里算的；页面里那些数字、卡、存粮、塔防战场都来自本地副本逐帧对账后的结果。
     刷新页面 = 重新拿最新快照从头对账。页面是单文件内嵌引擎（无外链）。
   </p>
 </footer>
@@ -1934,7 +1933,6 @@ var V4 = (() => {
   var frameChain = Promise.resolve();
 
   function el(id) { return document.getElementById(id); }
-  function shortHash(h) { return h ? h.slice(0, 10) + '…' : '—'; }
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
       return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
@@ -2080,14 +2078,12 @@ var V4 = (() => {
 
   function render() {
     if (!replica) return;
-    var hashes = replica.hashes();
     el('tick').textContent = '回合 ' + replica.currentTick;
-    el('hash').textContent = '整集群校验码 ' + shortHash(replica.stateHash());
     if (lastCheck) {
       var s = el('sync');
       if (lastCheck.ok) {
         s.className = 'pill ok';
-        s.textContent = '✓ 最近一帧一致（已核对 ' + checks + ' 帧）';
+        s.textContent = '✓ 与服务器同步一致（已核对 ' + checks + ' 帧）';
       } else {
         s.className = 'pill bad';
         s.textContent = '✗ 不一致：' + lastCheck.diffs.join('；');
@@ -2105,8 +2101,7 @@ var V4 = (() => {
       html += '<section class="shard">' +
         '<div class="shard-head"><h2>分区 ' + sid + '</h2>' +
         '<span class="chip">存粮 ' + Math.round(nd.food()) + ' 份</span>' +
-        '<span class="chip">木材 ' + Math.round(V4.getStockpile(k).count('wood')) + ' 份</span>' +
-        '<span class="chip">分区校验码 ' + shortHash(hashes.shards[sid]) + '</span></div>' +
+        '<span class="chip">木材 ' + Math.round(V4.getStockpile(k).count('wood')) + ' 份</span></div>' +
         '<div class="controls">' +
         '<button type="button" data-act="spawn" data-shard="' + sid + '">＋ 生成一只鼠</button>' +
         '<button type="button" data-act="food" data-shard="' + sid + '">＋ 撒 5 份存粮</button>' +
