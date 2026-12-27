@@ -16,6 +16,17 @@ export interface ShardServerConfig extends Omit<ShardInit, 'state' | 'extraInfo'
   port?: number;
 }
 
+const MAX_INPUT_CHARS = 64 * 1024 * 1024;
+
+function writeReply(socket: Socket, msg: unknown): void {
+  if (socket.destroyed || !socket.writable) return;
+  try {
+    socket.write(JSON.stringify(msg) + '\n');
+  } catch {
+    /* 对端已断开：丢弃回复 */
+  }
+}
+
 async function handleLine(socket: Socket, core: ShardCore, line: string): Promise<void> {
   let msg: { rid?: number; op: string; [k: string]: unknown };
   try {
@@ -25,11 +36,9 @@ async function handleLine(socket: Socket, core: ShardCore, line: string): Promis
   }
   try {
     const result = await core.handle(msg);
-    socket.write(JSON.stringify({ rid: msg.rid, ok: true, result }) + '\n');
+    writeReply(socket, { rid: msg.rid, ok: true, result });
   } catch (err) {
-    socket.write(
-      JSON.stringify({ rid: msg.rid, ok: false, error: err instanceof Error ? err.message : String(err) }) + '\n',
-    );
+    writeReply(socket, { rid: msg.rid, ok: false, error: err instanceof Error ? err.message : String(err) });
   }
 }
 
@@ -42,6 +51,11 @@ async function main(): Promise<void> {
     let buf = '';
     socket.on('data', (chunk: string) => {
       buf += chunk;
+      if (buf.length > MAX_INPUT_CHARS) {
+        // 防止无换行/超大包把主内存打爆：超限直接断开该连接
+        socket.destroy();
+        return;
+      }
       let nl: number;
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();

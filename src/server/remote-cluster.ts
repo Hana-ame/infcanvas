@@ -19,7 +19,11 @@ export interface RemoteShardSpec {
 export interface RemoteClusterOptions {
   seed: number;
   shards: readonly RemoteShardSpec[];
+  /** 单次 TCP RPC 超时（毫秒，含建连/发送/等待回复），缺省 10000 */
+  timeoutMs?: number;
 }
+
+const MAX_REPLY_BUF_CHARS = 64 * 1024 * 1024;
 
 interface Reply {
   rid: number;
@@ -31,89 +35,165 @@ interface Reply {
 interface Waiter {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
-/** 连到一个 shard-server 的 TCP 客户端（rid 配对请求-响应） */
+/** 连到一个 shard-server 的 TCP 客户端（rid 配对请求-响应；断连后下一次调用会自动尝试重连同一 host:port） */
 class RpcShardClient implements ShardCaller {
-  private readonly socket: Socket;
+  private socket: Socket | null = null;
+  private pendingSocket: Socket | null = null;
+  private connected = false;
+  private closed = false;
+  private buf = '';
   private readonly waiters = new Map<number, Waiter>();
   private nextRid = 1;
-  private buf = '';
-  private closed = false;
+  private connecting: Promise<void> | null = null;
 
-  private constructor(socket: Socket) {
-    this.socket = socket;
-    socket.setEncoding('utf8');
-    socket.on('data', (chunk: string) => {
-      this.buf += chunk;
-      let nl: number;
-      while ((nl = this.buf.indexOf('\n')) >= 0) {
-        const line = this.buf.slice(0, nl).trim();
-        this.buf = this.buf.slice(nl + 1);
-        if (!line) continue;
-        let msg: Reply;
-        try {
-          msg = JSON.parse(line) as Reply;
-        } catch {
-          continue;
-        }
-        const w = this.waiters.get(msg.rid);
-        if (!w) continue;
-        this.waiters.delete(msg.rid);
-        if (msg.ok) w.resolve(msg.result);
-        else w.reject(new Error(msg.error ?? 'shard server 错误'));
-      }
-    });
-    const fail = (err: Error): void => {
-      this.closed = true;
-      for (const w of this.waiters.values()) w.reject(err);
-      this.waiters.clear();
-    };
-    socket.on('close', () => fail(new Error('shard server 连接已关闭')));
-    socket.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))));
+  private constructor(
+    private readonly host: string,
+    private readonly port: number,
+    private readonly timeoutMs: number,
+  ) {}
+
+  static async connect(host: string, port: number, timeoutMs = 10000): Promise<RpcShardClient> {
+    const c = new RpcShardClient(host, port, timeoutMs);
+    await c.ensureSocket();
+    return c;
   }
 
-  static connect(host: string, port: number, timeoutMs = 5000): Promise<RpcShardClient> {
-    return new Promise((resolve, reject) => {
-      const socket = netConnect({ host, port });
+  private ensureSocket(): Promise<void> {
+    if (this.closed) return Promise.reject(new Error('shard server 连接已关闭'));
+    if (this.connected && this.socket && !this.socket.destroyed) return Promise.resolve();
+    if (this.connecting) return this.connecting;
+
+    const attempt = new Promise<void>((resolve, reject) => {
+      const socket = netConnect({ host: this.host, port: this.port });
+      this.pendingSocket = socket;
+      let settled = false;
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.connecting = null;
+        if (this.pendingSocket === socket) this.pendingSocket = null;
         socket.destroy();
-        reject(new Error(`连接 shard server 超时：${host}:${port}`));
-      }, timeoutMs);
-      socket.once('connect', () => {
+        reject(new Error(`连接 shard server 超时：${this.host}:${this.port}`));
+      }, this.timeoutMs);
+      const failConnect = (err: Error): void => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        resolve(new RpcShardClient(socket));
-      });
-      socket.once('error', (err) => {
-        clearTimeout(timer);
+        this.connecting = null;
+        if (this.pendingSocket === socket) this.pendingSocket = null;
+        socket.destroy();
         reject(err);
+      };
+      socket.once('error', (err) => {
+        if (!settled) failConnect(err instanceof Error ? err : new Error(String(err)));
+        else if (this.socket === socket) this.dropSocket(socket, err instanceof Error ? err : new Error(String(err)));
+      });
+      socket.once('connect', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.connecting = null;
+        if (this.pendingSocket === socket) this.pendingSocket = null;
+        this.socket = socket;
+        this.connected = true;
+        this.buf = '';
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk: string) => {
+          if (this.socket !== socket) return;
+          this.onData(chunk);
+        });
+        socket.on('close', () => this.dropSocket(socket, new Error('shard server 连接已关闭')));
+        socket.on('error', (err) => this.dropSocket(socket, err instanceof Error ? err : new Error(String(err))));
+        resolve();
       });
     });
+    this.connecting = attempt;
+    return attempt;
   }
 
-  call<T>(op: string, payload: Record<string, unknown> = {}): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      if (this.closed) {
-        reject(new Error('shard server 连接已关闭'));
-        return;
+  private onData(chunk: string): void {
+    this.buf += chunk;
+    if (this.buf.length > MAX_REPLY_BUF_CHARS) {
+      const s = this.socket;
+      if (s) this.dropSocket(s, new Error('shard server 回复缓冲超过上限'));
+      return;
+    }
+    let nl: number;
+    while ((nl = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, nl).trim();
+      this.buf = this.buf.slice(nl + 1);
+      if (!line) continue;
+      let msg: Reply;
+      try {
+        msg = JSON.parse(line) as Reply;
+      } catch {
+        continue;
       }
+      const w = this.waiters.get(msg.rid);
+      if (!w) continue;
+      this.waiters.delete(msg.rid);
+      clearTimeout(w.timer);
+      if (msg.ok) w.resolve(msg.result);
+      else w.reject(new Error(msg.error ?? 'shard server 错误'));
+    }
+  }
+
+  private dropSocket(socket: Socket, err: Error): void {
+    if (this.socket !== socket) return;
+    this.socket = null;
+    this.connected = false;
+    this.buf = '';
+    if (!socket.destroyed) socket.destroy();
+    for (const w of this.waiters.values()) {
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+    this.waiters.clear();
+  }
+
+  async call<T>(op: string, payload: Record<string, unknown> = {}): Promise<T> {
+    if (this.closed) throw new Error('shard server 连接已关闭');
+    // 断连后按需重连同一 host:port（适用于对端进程重启后 restore(snapshot) 重建连接）
+    await this.ensureSocket();
+    const socket = this.socket;
+    if (!socket || !this.connected || socket.destroyed) throw new Error('shard server 未连接');
+    return new Promise<T>((resolve, reject) => {
       const rid = this.nextRid++;
-      this.waiters.set(rid, { resolve: resolve as (v: unknown) => void, reject });
-      this.socket.write(JSON.stringify({ rid, op, ...payload }) + '\n');
+      const timer = setTimeout(() => {
+        this.waiters.delete(rid);
+        reject(new Error(`shard server RPC 超时（${this.timeoutMs}ms）：op=${op}`));
+      }, this.timeoutMs);
+      this.waiters.set(rid, { resolve: resolve as (v: unknown) => void, reject, timer });
+      try {
+        socket.write(JSON.stringify({ rid, op, ...payload }) + '\n');
+      } catch (err) {
+        clearTimeout(timer);
+        this.waiters.delete(rid);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
   close(): Promise<void> {
     this.closed = true;
-    for (const w of this.waiters.values()) w.reject(new Error('shard server 连接已关闭'));
+    const pending = this.pendingSocket;
+    if (pending && !pending.destroyed) pending.destroy();
+    this.pendingSocket = null;
+    const sock = this.socket;
+    this.socket = null;
+    this.connected = false;
+    for (const w of this.waiters.values()) {
+      clearTimeout(w.timer);
+      w.reject(new Error('shard server 连接已关闭'));
+    }
     this.waiters.clear();
+    if (!sock || sock.destroyed) return Promise.resolve();
     return new Promise<void>((resolve) => {
-      if (this.socket.destroyed) {
-        resolve();
-        return;
-      }
-      this.socket.once('close', () => resolve());
-      this.socket.end();
+      sock.once('close', () => resolve());
+      sock.destroy();
     });
   }
 }
@@ -128,10 +208,11 @@ export class RemoteCluster extends ShardedCluster {
     const ids = opts.shards.map((s) => s.id);
     if (new Set(ids).size !== ids.length) throw new Error(`shard id 重复：${ids.join(', ')}`);
     const clients = new Map<string, ShardCaller>();
+    const timeoutMs = opts.timeoutMs ?? 10000;
     try {
       for (const spec of opts.shards) {
         const host = spec.host ?? '127.0.0.1';
-        clients.set(spec.id, await RpcShardClient.connect(host, spec.port));
+        clients.set(spec.id, await RpcShardClient.connect(host, spec.port, timeoutMs));
       }
       const cluster = new RemoteCluster(seed, clients);
       await cluster.initHashes();

@@ -23,6 +23,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   Cluster,
   compareHashes,
+  HANDOFF_COMMAND,
   type ClusterHashes,
   type ClusterSnapshot,
   type ShardSpec,
@@ -45,6 +46,8 @@ export interface SequencerAuthority {
   hashes(): ClusterHashes;
   stateHash(): string;
   snapshot(): ClusterSnapshot | Promise<ClusterSnapshot>;
+  /** 可选：从快照原地恢复（Cluster / ShardedCluster 都提供）；Sequencer.restore 统一调用 */
+  restore?(snap: ClusterSnapshot): void | Promise<void>;
   appliedCommands(): readonly TickCommand[];
   terminate?(): Promise<void>;
 }
@@ -105,7 +108,8 @@ export class Sequencer {
   private _lastError: Error | null = null;
   /** tick / snapshot 串行队列（分布式后端是异步的：必须互斥，快照不能取到半路状态） */
   private taskQueue: Promise<unknown> = Promise.resolve();
-  private pendingTasks = 0;
+  /** autoTick 专用：上一自动 tick 是否还在算（与普通命令/快照排队解耦，避免高频命令把节拍饿死） */
+  private stepping = false;
   /** 已随帧广播到的 commandLog 下标（handoff 会在 tick 之间立即记日志，下一帧也要带上它） */
   private broadcastCursor = 0;
   readonly lastFrame: { current: SequencerFrame | null } = { current: null };
@@ -150,10 +154,16 @@ export class Sequencer {
     if (opts.autoTick !== false) {
       const tickMs = Math.max(1, opts.tickMs ?? 100);
       seq.timer = setInterval(() => {
-        if (seq.pendingTasks > 0) return; // 上一 tick 还在算（分布式后端是异步的）→ 跳过本次
-        void seq.step().catch((err) => {
-          seq._lastError = err instanceof Error ? err : new Error(String(err));
-        });
+        if (seq.stepping) return; // 上一 tick 还在算（分布式后端是异步的）→ 跳过本次
+        seq.stepping = true;
+        void seq
+          .step()
+          .catch((err) => {
+            seq._lastError = err instanceof Error ? err : new Error(String(err));
+          })
+          .finally(() => {
+            seq.stepping = false;
+          });
       }, tickMs);
     }
     return seq;
@@ -181,17 +191,14 @@ export class Sequencer {
     return this._lastError;
   }
 
-  /** 串行执行：tick 与 snapshot 互斥（保证快照永远是两个 tick 之间的完整状态） */
+  /** 串行执行：tick / snapshot / 命令定序 / handoff / restore 互斥（保证快照永远是完整状态） */
   private enqueue<T>(task: () => Promise<T> | T): Promise<T> {
-    this.pendingTasks++;
     const run = this.taskQueue.then(task, task);
     this.taskQueue = run.then(
       () => undefined,
       () => undefined,
     );
-    return run.finally(() => {
-      this.pendingTasks--;
-    });
+    return run;
   }
 
   /** 应用一个 tick 并广播帧（autoTick=false 的测试 / 外部调度器用；分布式后端异步，需 await） */
@@ -229,6 +236,37 @@ export class Sequencer {
     return this.enqueue(async () => {
       if (!this.authority.handoff) throw new Error('当前权威后端不支持 handoff');
       await this.authority.handoff(from, to, eid);
+    });
+  }
+
+  /**
+   * 从快照恢复权威（故障隔离后统一走这里，而不是外部直接改 authority）：
+   *  - 经串行队列调用后端 restore（进程内 Cluster / WorkerCluster / RemoteCluster 均支持）；
+   *  - 重置广播游标（否则回滚后 slice(旧游标) 为空、副本漏收命令）；
+   *  - 重置上行命令 seq（从恢复日志里最大 seq + 1 起，避免与恢复后同 tick 已有命令撞号）；
+   *  - 向所有在线客户端重推全量快照，让它们重建本地副本后继续追帧。
+   */
+  restore(snap: ClusterSnapshot): Promise<void> {
+    return this.enqueue(async () => {
+      if (!this.authority.restore) throw new Error('当前权威后端不支持 restore');
+      await this.authority.restore(snap);
+      const log = this.authority.appliedCommands();
+      this.broadcastCursor = log.length;
+      let maxSeq = 0;
+      for (const c of log) if (Number.isInteger(c.seq) && c.seq > maxSeq) maxSeq = c.seq;
+      this.nextSeq = maxSeq + 1;
+      this.lastFrame.current = null;
+      this._lastError = null;
+      const msg: ServerMsg = {
+        t: 'snapshot',
+        dt: this.dt,
+        snapshot: clone(snap),
+        hashes: this.authority.hashes(),
+      };
+      const raw = JSON.stringify(msg);
+      for (const ws of this.clients) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(raw);
+      }
     });
   }
 
@@ -271,6 +309,12 @@ export class Sequencer {
       });
     } catch (err) {
       this._lastError = err instanceof Error ? err : new Error(String(err));
+      // 快照失败（如权威处于隔离态拒绝导出撕裂快照）：不加入广播集，直接断开该连接，客户端重连等待会立刻失败
+      try {
+        ws.close(1011, 'snapshot failed');
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -290,6 +334,8 @@ export class Sequencer {
     void this.enqueue(() => {
       try {
         if (typeof msg.type !== 'string' || msg.type === '') throw new Error('命令 type 必须是非空字符串');
+        // 保留内部命令（handoff）只允许服务端代码经 Sequencer.handoff() 发起，客户端一律拒绝（不受白名单是否配置影响）
+        if (msg.type === HANDOFF_COMMAND) throw new Error(`保留命令不允许客户端发送：${msg.type}`);
         if (this.allow && !this.allow.has(msg.type)) throw new Error(`命令不在白名单：${msg.type}`);
         const target = typeof msg.target === 'string' && msg.target !== '' ? msg.target : '*';
         if (target !== '*' && !this.authority.hasShard(target)) throw new Error(`未知 shard：${target}`);
@@ -339,8 +385,8 @@ export class SequencerClient {
     { resolve: (v: { tick: number; seq: number }) => void; reject: (e: Error) => void }
   >();
   private nextId = 1;
-  private tickWaiters: { tick: number; resolve: () => void }[] = [];
-  private frameWaiters: ((frame: SequencerFrame) => void)[] = [];
+  private tickWaiters: { tick: number; resolve: () => void; reject: (e: Error) => void }[] = [];
+  private frameWaiters: { resolve: (f: SequencerFrame) => void; reject: (e: Error) => void }[] = [];
   /** 帧的本地副本推进是异步的（await tickAsync）：必须串行排队，保证逐帧按序应用 */
   private frameChain: Promise<void> = Promise.resolve();
   /** 最近一次帧应用异常（正常为 null） */
@@ -357,11 +403,18 @@ export class SequencerClient {
     ws.on('message', (data) => this.onMessage(data.toString()));
     ws.on('close', () => {
       this.closed = true;
-      for (const a of this.acks.values()) a.reject(new Error('连接已关闭'));
+      const closedErr = new Error('连接已关闭');
+      for (const a of this.acks.values()) a.reject(closedErr);
       this.acks.clear();
-      if (this.snapshotWaiter && !this._replica) {
+      for (const w of this.tickWaiters) w.reject(closedErr);
+      this.tickWaiters = [];
+      for (const w of this.frameWaiters) w.reject(closedErr);
+      this.frameWaiters = [];
+      if (this.snapshotWaiter) {
         this.snapshotError = new Error('连接已关闭（未收到快照）');
-        this.snapshotWaiter();
+        const w = this.snapshotWaiter;
+        this.snapshotWaiter = null;
+        w();
       }
     });
     ws.on('error', () => {});
@@ -406,13 +459,19 @@ export class SequencerClient {
       return;
     }
     if (msg.t === 'snapshot') {
-      this._replica = Cluster.fromSnapshot(msg.snapshot, this.specs);
-      this.lastServerFrame = null;
-      this.checks.length = 0;
-      this.frameError = null;
-      const w = this.snapshotWaiter;
-      this.snapshotWaiter = null;
-      if (w) w();
+      // 快照也进 frameChain：如果此刻上一帧的异步 tickAsync 还没算完，先让它收尾，再整体替换副本，
+      // 避免在途 applyFrame 把旧帧的 check / lastServerFrame 写回新快照之后（重连/恢复重推快照时的竞态）
+      const snapMsg = msg;
+      this.frameChain = this.frameChain.then(() => this.applySnapshot(snapMsg)).catch((err) => {
+        const e = err instanceof Error ? err : new Error(String(err));
+        this.frameError = e;
+        if (this.snapshotWaiter) {
+          this.snapshotError = e;
+          const w = this.snapshotWaiter;
+          this.snapshotWaiter = null;
+          w();
+        }
+      });
       return;
     }
     if (msg.t === 'ack') {
@@ -433,12 +492,30 @@ export class SequencerClient {
     }
   }
 
+  private applySnapshot(msg: Extract<ServerMsg, { t: 'snapshot' }>): void {
+    this._replica = Cluster.fromSnapshot(msg.snapshot, this.specs);
+    this.lastServerFrame = null;
+    this.checks.length = 0;
+    this.frameError = null;
+    this.snapshotError = null;
+    const w = this.snapshotWaiter;
+    this.snapshotWaiter = null;
+    if (w) w();
+  }
+
   private async applyFrame(frame: SequencerFrame): Promise<void> {
     const r = this._replica;
     if (r) {
       if (frame.tick === r.currentTick) {
-        // 快照里已经带着“在 tick 之间立即生效的 handoff 命令”：这类命令已经在快照状态里生效过，不能再应用一次
-        const known = new Set(r.appliedCommands().map((c) => `${c.tick}:${c.seq}:${c.type}`));
+        // 快照里已经带着“在 tick 之间立即生效的 handoff 命令”：这类命令已经在快照状态里生效过，不能再应用一次。
+        // 只需要扫日志尾部当前 tick 的记录（日志按 tick 非降序），避免长会话每帧 O(历史) 全量建集合。
+        const known = new Set<string>();
+        const log = r.appliedCommands();
+        for (let i = log.length - 1; i >= 0; i--) {
+          const c = log[i];
+          if (c.tick < frame.tick) break;
+          if (c.tick === frame.tick) known.add(`${c.tick}:${c.seq}:${c.type}`);
+        }
         let tickError: string | null = null;
         try {
           for (const cmd of frame.commands) {
@@ -484,7 +561,10 @@ export class SequencerClient {
         w.resolve();
       }
     }
-    for (const w of [...this.frameWaiters]) w(frame);
+    for (const w of [...this.frameWaiters]) {
+      this.frameWaiters = this.frameWaiters.filter((x) => x !== w);
+      w.resolve(frame);
+    }
   }
 
   /** 发一条上行命令并等权威 ack（返回权威分配的 (tick, seq)）；被拒绝 → reject(错误原因) */
@@ -512,6 +592,7 @@ export class SequencerClient {
   /** 等权威帧追到 tick >= 目标（frame.tick 是已应用完的 tick 编号） */
   waitForFrame(tick: number): Promise<void> {
     if (this.lastServerFrame && this.lastServerFrame.tick >= tick) return Promise.resolve();
+    if (this.closed) return Promise.reject(new Error('连接已关闭'));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`等待帧 tick=${tick} 超时（${this.timeoutMs}ms）`)), this.timeoutMs);
       this.tickWaiters.push({
@@ -520,19 +601,28 @@ export class SequencerClient {
           clearTimeout(timer);
           resolve();
         },
+        reject: (e: Error) => {
+          clearTimeout(timer);
+          reject(e);
+        },
       });
     });
   }
 
   waitForNextFrame(): Promise<SequencerFrame> {
+    if (this.closed) return Promise.reject(new Error('连接已关闭'));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`等待下一帧超时（${this.timeoutMs}ms）`)), this.timeoutMs);
-      const once = (f: SequencerFrame): void => {
-        clearTimeout(timer);
-        this.frameWaiters = this.frameWaiters.filter((x) => x !== once);
-        resolve(f);
-      };
-      this.frameWaiters.push(once);
+      this.frameWaiters.push({
+        resolve: (f: SequencerFrame) => {
+          clearTimeout(timer);
+          resolve(f);
+        },
+        reject: (e: Error) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
     });
   }
 

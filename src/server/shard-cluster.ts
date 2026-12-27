@@ -117,83 +117,78 @@ export abstract class ShardedCluster {
     this.assertHealthy();
     if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt 必须是正的有限数：${dt}`);
     const T = this._tick;
-
-    // 0) phase 0：执行本 tick 到期的保留 handoff 命令（离线重放 / 副本侧用；权威侧 handoff() 已立即执行）
-    const dueHandoffs = this.queue.filter((c) => c.type === HANDOFF_COMMAND && c.tick <= T);
-    for (const cmd of dueHandoffs) {
-      if (cmd.tick < T) {
-        const err = new Error(`命令 tick ${cmd.tick} 已过期（当前 ${T}）`);
-        this._fault = err;
-        throw err;
+    try {
+      // 0) phase 0：执行本 tick 到期的保留 handoff 命令（离线重放 / 副本侧用；权威侧 handoff() 已立即执行）
+      const dueHandoffs = this.queue.filter((c) => c.type === HANDOFF_COMMAND && c.tick <= T);
+      // 先整体校验参数（过期 / 未知 shard / 源=目标 / 非整数 eid），避免执行到一半才失败
+      for (const cmd of dueHandoffs) {
+        if (cmd.tick < T) throw new Error(`命令 tick ${cmd.tick} 已过期（当前 ${T}）`);
+        const args = cmd.args ?? {};
+        const from = String(args.from);
+        const to = String(args.to);
+        const eid = Number(args.eid);
+        this.caller(from);
+        this.caller(to);
+        if (from === to) throw new Error(`handoff 源与目标相同：${from}`);
+        if (!Number.isInteger(eid)) throw new Error(`handoff eid 必须是整数：${String(args.eid)}`);
       }
-      const idx = this.queue.indexOf(cmd);
-      if (idx >= 0) this.queue.splice(idx, 1);
-      const args = cmd.args ?? {};
-      const from = String(args.from);
-      const to = String(args.to);
-      const eid = Number(args.eid);
-      this.caller(from);
-      this.caller(to);
-      if (from === to) throw new Error(`handoff 源与目标相同：${from}`);
-      try {
+      for (const cmd of dueHandoffs) {
+        const idx = this.queue.indexOf(cmd);
+        if (idx >= 0) this.queue.splice(idx, 1);
+        const args = cmd.args ?? {};
+        const from = String(args.from);
+        const to = String(args.to);
+        const eid = Number(args.eid);
         const r = await this.call<{ packet: HandoffPacket; seq: number; hash?: string }>(from, 'exportEntity', { eid });
         const target = this.pending.get(to)!;
         target.push({ from, fromEpoch: 0, toEpoch: 0, kind: HANDOFF_KIND, data: r.packet, seq: r.seq });
         if (target.length > 1) target.sort(compareInbox);
         if (r.hash) this.shardHashes[from] = r.hash;
         this.commandLog.push(cmd);
-      } catch (err) {
-        const e = err instanceof Error ? err : new Error(String(err));
-        this._fault = e;
-        throw e;
       }
-    }
 
-    // 1) inbox：pending → 各 shard 的 step 消息（清空 pending）
-    const inboxByShard = new Map<string, InMessage[]>();
-    for (const id of this.shardIds) {
-      inboxByShard.set(id, this.pending.get(id)!);
-      this.pending.set(id, []);
-    }
-
-    // 2) 本 tick 命令按 seq 全序应用 → 组每个 shard 的命令清单
-    const cmdsByShard = new Map<string, { type: string; args: Record<string, unknown> }[]>();
-    for (const id of this.shardIds) cmdsByShard.set(id, []);
-    while (this.queue.length > 0 && this.queue[0].tick <= T) {
-      const cmd = this.queue.shift()!;
-      if (cmd.tick < T) throw new Error(`命令 tick ${cmd.tick} 已过期（当前 ${T}）`);
-      if (cmd.type === HANDOFF_COMMAND) {
-        throw new Error(`保留命令 ${HANDOFF_COMMAND} 应由 phase 0 处理（tick=${T}）`);
+      // 1) inbox：pending → 各 shard 的 step 消息（清空 pending）
+      const inboxByShard = new Map<string, InMessage[]>();
+      for (const id of this.shardIds) {
+        inboxByShard.set(id, this.pending.get(id)!);
+        this.pending.set(id, []);
       }
-      if (cmd.target === '*') {
-        for (const id of this.shardIds) cmdsByShard.get(id)!.push({ type: cmd.type, args: cmd.args ?? {} });
-      } else {
-        this.caller(cmd.target); // 未知目标响亮抛错
-        cmdsByShard.get(cmd.target)!.push({ type: cmd.type, args: cmd.args ?? {} });
-      }
-      this.commandLog.push(cmd);
-    }
 
-    // 3) 各 shard 并行推进（真多核 / 真多进程落点）；用 allSettled 等全部在途请求落地，
-    //    任一 shard 失败则隔离整个集群（避免部分 shard 已前进、全局 tick 没前进的撕裂状态）
-    type StepReply = { outbox: OutMessage[]; hash: string; tick: number };
-    const settled = await Promise.allSettled(
-      this.shardIds.map((id) =>
-        this.call<StepReply>(id, 'step', {
-          dt,
-          inbox: inboxByShard.get(id),
-          commands: cmdsByShard.get(id),
-        }),
-      ),
-    );
-    const rejected = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-    if (rejected) {
-      const reason = rejected.reason instanceof Error ? rejected.reason.message : String(rejected.reason);
-      const err = new Error(`tick ${T} 分片步进失败，集群已隔离（用 restore(snapshot) 恢复）：${reason}`);
-      this._fault = err;
-      throw err;
-    }
-    try {
+      // 2) 本 tick 命令按 seq 全序应用 → 组每个 shard 的命令清单
+      const cmdsByShard = new Map<string, { type: string; args: Record<string, unknown> }[]>();
+      for (const id of this.shardIds) cmdsByShard.set(id, []);
+      while (this.queue.length > 0 && this.queue[0].tick <= T) {
+        const cmd = this.queue.shift()!;
+        if (cmd.tick < T) throw new Error(`命令 tick ${cmd.tick} 已过期（当前 ${T}）`);
+        if (cmd.type === HANDOFF_COMMAND) {
+          throw new Error(`保留命令 ${HANDOFF_COMMAND} 应由 phase 0 处理（tick=${T}）`);
+        }
+        if (cmd.target === '*') {
+          for (const id of this.shardIds) cmdsByShard.get(id)!.push({ type: cmd.type, args: cmd.args ?? {} });
+        } else {
+          this.caller(cmd.target); // 未知目标响亮抛错
+          cmdsByShard.get(cmd.target)!.push({ type: cmd.type, args: cmd.args ?? {} });
+        }
+        this.commandLog.push(cmd);
+      }
+
+      // 3) 各 shard 并行推进（真多核 / 真多进程落点）；用 allSettled 等全部在途请求落地，
+      //    任一 shard 失败则隔离整个集群（避免部分 shard 已前进、全局 tick 没前进的撕裂状态）
+      type StepReply = { outbox: OutMessage[]; hash: string; tick: number };
+      const settled = await Promise.allSettled(
+        this.shardIds.map((id) =>
+          this.call<StepReply>(id, 'step', {
+            dt,
+            inbox: inboxByShard.get(id),
+            commands: cmdsByShard.get(id),
+          }),
+        ),
+      );
+      const rejected = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (rejected) {
+        const reason = rejected.reason instanceof Error ? rejected.reason.message : String(rejected.reason);
+        throw new Error(`tick ${T} 分片步进失败，集群已隔离（用 restore(snapshot) 恢复）：${reason}`);
+      }
       const stepReplies = settled.map((r) => (r as PromiseFulfilledResult<StepReply>).value);
       // 4) 收 outbox → 路由到目标 pending（dueTick = T+1），按 (from, seq) 排序
       this.shardIds.forEach((id, i) => {
@@ -212,6 +207,7 @@ export abstract class ShardedCluster {
       // 5) barrier
       this._tick = T + 1;
     } catch (err) {
+      // 任何阶段抛错（含 phase 0/1/2 的参数/路由错误）都隔离整个集群：状态可能已半改，禁止继续 tick 或导出快照
       const e = err instanceof Error ? err : new Error(String(err));
       this._fault = e;
       throw e;
@@ -271,6 +267,7 @@ export abstract class ShardedCluster {
   }
 
   hashes(): ClusterHashes {
+    this.assertHealthy();
     const shards: Record<string, string> = {};
     const pending: Record<string, InMessage[]> = {};
     for (const id of this.shardIds) {
@@ -285,12 +282,15 @@ export abstract class ShardedCluster {
   }
 
   async snapshot(): Promise<ClusterSnapshot> {
+    this.assertHealthy();
     const shards: Record<string, KernelState> = {};
     const pending: Record<string, InMessage[]> = {};
     for (const id of this.shardIds) {
       shards[id] = await this.call<KernelState>(id, 'snapshot');
       pending[id] = clone(this.pending.get(id)!);
     }
+    // 取快照期间若被并发操作打成隔离态，不能把半路结果当完整快照交出去
+    this.assertHealthy();
     return { seed: this.seed, tick: this._tick, shards, pending, commandLog: clone(this.commandLog) };
   }
 

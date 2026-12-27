@@ -456,3 +456,34 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **79 files / 738 passed**（引擎相关含 P0 回归 10 文件 72 例）。
 
 **本轮未修（仍按 Gemini 清单留在 P1/P2）**：card-draw 单流 `k.rng()` 与 `onDespawn` 钩子、`entities()`/`slice` 写边界、分布式 epoch 围栏（`fromEpoch/toEpoch` 仍写死 0）、`resetShard` 时钟对齐、RPC/worker 超时与 `exit` 监听、TCP/WS 鉴权与背压、每 tick 全量 stateHash/JSON 拷贝性能优化等。
+
+### 6.15 Gemini 第二轮复审后的 2 个新 P0 + P1 修复（2026-12-27 追加）
+
+**背景**：Gemini（Neon / Task 模式，重新导入分支 URL `https://github.com/Hana-ame/infcanvas/tree/rewrite/v4-core`）第二轮复审结论：4 个 P0 中 3 个通过（P0-1/P0-2/P0-4①），P0-3 主链路通过但恢复组合有边界，P0-4② 未完全闭环；另抓出 2 个新 P0 + 4 个 P1 + 若干 P2。本轮把 2 个新 P0、4 个 P1 与主要 P2 一起修掉并补回归。
+
+| 类别 | 问题 | 修法 | 落点 |
+|---|---|---|---|
+| 新 P0 | 隔离态下 `snapshot()/hashes()` 未拦截，新连接可能拿到「一半新一半旧」的撕裂快照 | `ShardedCluster.hashes()` / `snapshot()` 开头调 `assertHealthy()`，`snapshot()` 取完后再次校验；`Sequencer.sendSnapshot` 失败时关闭该连接（1011）且不加入广播集 | `src/server/shard-cluster.ts`、`src/server/sequencer.ts` |
+| 新 P0 | worker 线程真崩溃退出（OOM / `process.exit`，不触发 `error`）→ 等待 Promise 永不 settle，tick / parallelForEach 永久挂死 | `ShardWorker` 监听 `exit`，记录 `dead` 并 reject ready + 全部 waiters，后续 `call()` 立刻拒绝；`NodeParallelExecutor` 每 worker 记录 `dead` + 监听 `exit`，`create()` 预热失败自动 terminate；`RemoteCluster` 的 `RpcShardClient` 增单次 RPC 超时（默认 10s）、断连后按需自动重连同一 host:port、回复缓冲 64MB 上限、close 直接 destroy 不等对端；`shard-server` 写前检查 + 输入缓冲 64MB 上限；`spawnShardProcess` 支持指定端口（同端口重启恢复） | `src/server/cluster-worker.ts`、`src/server/parallel-node.ts`、`src/server/remote-cluster.ts`、`src/server/shard-server.ts`、`src/server/shard-process.ts` |
+| P1 | 客户端可注入保留命令 `$handoff`（未配白名单时绕过 `Sequencer.handoff()`） | `Sequencer.onClientMessage` 无条件拒绝 `msg.type === HANDOFF_COMMAND`（先于白名单判断） | `src/server/sequencer.ts` |
+| P1 | `ShardedCluster.tick()` phase 0/1/2 抛错不置 `_fault`，状态半改后继续静默分叉 | phase 0 先整体预校验（过期 / 未知 shard / 源=目标 / 非整数 eid）再执行；整个 tick 管线（phase 0~5）包进外层 try/catch，任何异常都置 `_fault` 并抛出 | `src/server/shard-cluster.ts` |
+| P1 | Sequencer 无统一恢复入口；外部直接恢复底层集群会让 `broadcastCursor` 失步（回滚后日志变短、游标停高位），后续帧漏发命令、在线副本分叉且不重推快照 | `Cluster` 新增原地 `restore(snap)`（重建 Kernel / pending / commandLog / tick / nextHandoffSeq，清空 queue）；`Sequencer.restore(snap)` 串行调用后端 restore，重置 `broadcastCursor`、上行 `nextSeq`（日志最大 seq+1）、`lastFrame` / `lastError`，并向全部在线客户端重推全量快照 | `src/engine/cluster.ts`、`src/server/sequencer.ts` |
+| P1 | `SequencerClient` 收到 snapshot 未与在途 `frameChain` 串行，旧帧收尾会把 check / lastServerFrame 写回新快照之后 | snapshot 处理也进 `frameChain`（`applySnapshot`）；`waitForNextFrame` 等待者改带 reject；`known` 去重只扫日志尾部当前 tick（去掉每帧 O(历史)）；close 时立刻 reject `tickWaiters` / `frameWaiters`；已关闭后 `waitForFrame/NextFrame` 立刻拒绝 | `src/server/sequencer.ts` |
+| P2 | `autoTick` 与命令/快照共享 `pendingTasks` 计数，高频命令会饿死自动节拍 | 改为独立 `stepping` 标志；`enqueue` 移除 `pendingTasks` | `src/server/sequencer.ts` |
+| P2 | 玩法边界静态扫描漏副作用 import / 动态 import / require / `.mts` | `gameplay-boundary.test.ts` 统一 `importSpecifiers()` 收集四类说明符，walk 纳入 `.mts` | `src/__tests__/gameplay-boundary.test.ts` |
+
+**新增测试**：`src/__tests__/engine-p0-round2.test.ts` 10 例 + 崩溃辅助模块 `src/__tests__/helpers/crash-demo-modules.ts`：
+1. 隔离态 `hashes/stateHash/snapshot` 均抛「已隔离」，`restore` 后恢复；
+2. 隔离态下 `SequencerClient.connect` 拿不到快照（连接被断开/报已隔离）；
+3. `ShardedCluster.tick` phase 0 非法 handoff 与 phase 2 未知 target 都置 `fault`；
+4. `WorkerCluster` 中 shard `process.exit` 与 `NodeParallelExecutor` 中 worker `process.exit` 都快速拒绝不挂死，后续调用立刻拒绝；
+5. 客户端伪造 `$handoff` 被拒（无白名单时也拒），正常命令照常；
+6. `Sequencer.restore` 后在线客户端收到重推快照、游标/seq 重置、后续帧逐帧对账一致；
+7. 慢异步系统下 frame 在途时收到 snapshot，旧帧不会把 `checks`/`lastServerFrame` 写回；`close()` 立即拒绝 `waitForFrame`/`waitForNextFrame`；
+8. `WorkerCluster` 走 `Sequencer.handoff`：在线副本与新连接快照一致（带模块状态）；
+9. `RemoteCluster` 对端不回包时 RPC 超时快速失败；
+10. `RemoteCluster` 分片进程被杀 → 隔离，同端口重启后 `restore` 自动重连并 `loadState` 恢复，后续 tick 与参照一致。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **84 files / 771 passed**（含同分支 `e779549` 玩法插件解耦后的用例；本批新增 10 例）。
+
+**仍未处理（后续）**：分布式 epoch 围栏（`fromEpoch/toEpoch` 仍写死 0）、TCP/WS 鉴权与 TLS、慢客户端背压、每 tick 全量 stateHash/JSON 拷贝性能优化等。

@@ -42,6 +42,8 @@ export interface SpawnShardProcessOptions {
   modulesConfig?: unknown;
   /** 监听地址，缺省 127.0.0.1 */
   host?: string;
+  /** 监听端口，缺省 0（系统分配空闲端口；进程重启恢复测试可指定原端口） */
+  port?: number;
 }
 
 export interface ShardProcessHandle {
@@ -62,7 +64,7 @@ export async function spawnShardProcess(opts: SpawnShardProcessOptions): Promise
     modulesEntry: opts.modulesEntry,
     modulesConfig: opts.modulesConfig ?? null,
     host,
-    port: 0,
+    port: opts.port ?? 0,
   };
   const entry = fileURLToPath(new URL('./shard-server.ts', import.meta.url));
   const child = spawn(process.execPath, ['--import', tsxImportSpecifier(), entry, JSON.stringify(cfg)], {

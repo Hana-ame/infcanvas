@@ -34,6 +34,8 @@ class ShardWorker implements ShardCaller {
   private readonly waiters = new Map<number, Waiter>();
   private nextRid = 1;
   readonly ready: Promise<void>;
+  private dead: Error | null = null;
+  private closing = false;
 
   constructor(workerData: Record<string, unknown>) {
     this.worker = new Worker(new URL('./shard-worker.ts', import.meta.url), {
@@ -66,6 +68,16 @@ class ShardWorker implements ShardCaller {
     });
     this.worker.on('error', (err) => {
       const e = err instanceof Error ? err : new Error(String(err));
+      this.dead = e;
+      readyReject(e);
+      this.rejectAll(e);
+    });
+    // 只监听 error 不够（OOM / process.exit 不会触发 error）：监听 exit 并拒绝全部等待中的调用，
+    // 避免 tick 的 Promise.allSettled 永久挂死。正常 close() 已先设 closing 并自己 reject 等待者。
+    this.worker.on('exit', (code) => {
+      if (this.closing) return;
+      const e = new Error(`shard worker 异常退出（code=${code}）`);
+      this.dead = e;
       readyReject(e);
       this.rejectAll(e);
     });
@@ -77,6 +89,7 @@ class ShardWorker implements ShardCaller {
   }
 
   call<T>(op: string, payload: Record<string, unknown> = {}): Promise<T> {
+    if (this.dead) return Promise.reject(this.dead);
     return new Promise<T>((resolve, reject) => {
       const rid = this.nextRid++;
       this.waiters.set(rid, { resolve: resolve as (v: unknown) => void, reject });
@@ -85,7 +98,9 @@ class ShardWorker implements ShardCaller {
   }
 
   async close(): Promise<void> {
-    this.rejectAll(new Error('shard worker 已关闭'));
+    this.closing = true;
+    if (!this.dead) this.dead = new Error('shard worker 已关闭');
+    this.rejectAll(this.dead);
     await this.worker.terminate();
   }
 }

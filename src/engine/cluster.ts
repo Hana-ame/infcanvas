@@ -177,6 +177,32 @@ export class Cluster {
     return c;
   }
 
+  /**
+   * 原地从快照恢复（Sequencer.restore 用）：重建各 shard Kernel，恢复 pending / commandLog / tick / handoff 序号，
+   * 清空待跑命令队列。失败（seed 不匹配 / 缺 shard 状态）不修改任何现有状态。
+   */
+  restore(snap: ClusterSnapshot): void {
+    if ((snap.seed >>> 0) !== this.seed) throw new Error(`快照 seed 不匹配：${snap.seed} ≠ ${this.seed}`);
+    const nextKernels = new Map<string, Kernel>();
+    for (const id of this.shardIds) {
+      const state = snap.shards[id];
+      if (!state) throw new Error(`快照缺少 shard ${id} 的状态`);
+      nextKernels.set(id, Kernel.create({ state: clone(state), modules: this.specs.get(id)!.modules }));
+    }
+    for (const id of this.shardIds) {
+      this.kernels.set(id, nextKernels.get(id)!);
+      this.pending.set(id, clone(snap.pending[id] ?? []));
+    }
+    this.commandLog.length = 0;
+    this.commandLog.push(...clone(snap.commandLog));
+    this.queue.length = 0;
+    this._tick = snap.tick;
+    this.nextHandoffSeq = HANDOFF_SEQ_BASE;
+    for (const cmd of this.commandLog) {
+      if (cmd.type === HANDOFF_COMMAND) this.nextHandoffSeq = Math.max(this.nextHandoffSeq, cmd.seq + 1);
+    }
+  }
+
   /** 当前公共 tick（下一次 Cluster.tick 处理的就是这个 tick 的命令） */
   get currentTick(): number {
     return this._tick;

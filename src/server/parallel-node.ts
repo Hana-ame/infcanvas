@@ -33,6 +33,7 @@ interface Waiter {
 export class NodeParallelExecutor implements ParallelExecutor {
   private readonly workers: Worker[] = [];
   private readonly waiters: Waiter[][] = [];
+  private readonly dead: (Error | null)[] = [];
   private nextRid = 1;
   private closed = false;
 
@@ -49,6 +50,7 @@ export class NodeParallelExecutor implements ParallelExecutor {
       });
       const idx = i;
       this.waiters.push([]);
+      this.dead.push(null);
       w.on('message', (msg: Reply) => {
         const waiter = this.waiters[idx]?.[msg.rid];
         if (!waiter) return;
@@ -57,7 +59,16 @@ export class NodeParallelExecutor implements ParallelExecutor {
         else waiter.reject(new Error(msg.error ?? 'worker 错误'));
       });
       w.on('error', (err) => {
-        this.rejectAll(idx, err instanceof Error ? err : new Error(String(err)));
+        const e = err instanceof Error ? err : new Error(String(err));
+        this.dead[idx] = e;
+        this.rejectAll(idx, e);
+      });
+      // worker 崩溃退出（OOM / process.exit）不会触发 error：必须监听 exit，否则 run() 的 Promise 永久挂起
+      w.on('exit', (code) => {
+        if (this.closed) return;
+        const e = new Error(`entity-task worker 异常退出（code=${code}）`);
+        this.dead[idx] = e;
+        this.rejectAll(idx, e);
       });
       this.workers.push(w);
     }
@@ -67,7 +78,12 @@ export class NodeParallelExecutor implements ParallelExecutor {
     const size = Math.max(1, opts.size ?? Math.min(4, Math.max(1, availableParallelism() - 1)));
     const ex = new NodeParallelExecutor(size, opts.modulesEntry, opts.modulesConfig);
     // 预热：让每个 worker 先加载模块，避免第一次 run 把加载耗时算进并行段
-    await Promise.all(ex.workers.map((w, i) => ex.call(i, { op: 'ping' }).catch((e) => { throw e; })));
+    try {
+      await Promise.all(ex.workers.map((w, i) => ex.call(i, { op: 'ping' })));
+    } catch (err) {
+      await ex.terminate().catch(() => {});
+      throw err;
+    }
     return ex;
   }
 
@@ -80,10 +96,17 @@ export class NodeParallelExecutor implements ParallelExecutor {
   }
 
   private call(wi: number, payload: Record<string, unknown>): Promise<unknown> {
+    if (this.closed) return Promise.reject(new Error('NodeParallelExecutor 已关闭'));
+    if (this.dead[wi]) return Promise.reject(this.dead[wi]!);
     return new Promise((resolve, reject) => {
       const rid = this.nextRid++;
       this.waiters[wi][rid] = { resolve, reject };
-      this.workers[wi].postMessage({ rid, ...payload });
+      try {
+        this.workers[wi].postMessage({ rid, ...payload });
+      } catch (err) {
+        delete this.waiters[wi][rid];
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
