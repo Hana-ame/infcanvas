@@ -104,7 +104,7 @@ describe('gameplays/card-draw —— 只做抽卡', () => {
     expect(a.uses._stun).toBe(1);
   });
 
-  it('加权轮盘：1:3 权重 ≈ 25% / 75%（4000 次抽样，固定 seed）', () => {
+  it('加权轮盘：1:3 权重 ≈ 25% / 75%（4000 次抽样，固定 seed；无状态随机按 tick 取不同样本）', () => {
     const { k, cd } = make();
     const actor = k.spawn('pawn', {});
     cd.enroll(actor.id);
@@ -113,6 +113,7 @@ describe('gameplays/card-draw —— 只做抽卡', () => {
     const counts: Record<string, number> = { light: 0, heavy: 0 };
     const N = 4000;
     for (let i = 0; i < N; i++) {
+      k.state.tick = i; // 随机 = k.rand('card-draw.draw', actor.id)，按 (seed, tick, 域, 角色 id) 取值 → 换 tick 换样本
       const c = cd.draw(actor.id);
       expect(c).not.toBeNull();
       counts[c!.id]++;
@@ -120,6 +121,41 @@ describe('gameplays/card-draw —— 只做抽卡', () => {
     expect(counts.light + counts.heavy).toBe(N);
     expect(counts.light / N).toBeGreaterThan(0.22);
     expect(counts.light / N).toBeLessThan(0.28);
+  });
+
+  it('抽卡随机按角色独立：别的角色 enroll / 迁移 / 销毁都不改我这只的抽卡序列；同 tick 重复抽同一个数', () => {
+    const run = (withOthers: boolean) => {
+      const { k, cd } = make({}, 21);
+      cd.register({ id: 'a', label: 'A', series: 's', weight: 2 });
+      cd.register({ id: 'b', label: 'B', series: 's', weight: 3 });
+      cd.register({ id: 'c', label: 'C', series: 's', weight: 5 });
+      const mine = k.spawn('pawn', { name: 'mine' });
+      cd.enroll(mine.id);
+      let others: number[] = [];
+      if (withOthers) {
+        others = [k.spawn('pawn', { name: 'o1' }), k.spawn('pawn', { name: 'o2' })].map((e) => e.id);
+        for (const id of others) cd.enroll(id);
+        cd.forceCard(others[0], 'a');
+      }
+      const seq: string[] = [];
+      for (let t = 0; t < 40; t++) {
+        if (withOthers && t === 10) cd.unenroll(others[0]); // 迁移/退出抽卡
+        if (withOthers && t === 20) k.despawn(others[1]); // 销毁
+        k.tick(1);
+        seq.push(String(cd.actor(mine.id)!.cardId));
+      }
+      return seq.join(',');
+    };
+    const solo = run(false);
+    const noisy = run(true);
+    expect(noisy).toBe(solo);
+    // 同 tick 同一角色重复调用 → 无状态随机给出同一个结果（draw() 只是预览）
+    const { k, cd } = make({}, 33);
+    cd.register({ id: 'x', label: 'X', series: 's', weight: 1 });
+    cd.register({ id: 'y', label: 'Y', series: 's', weight: 1 });
+    const a = k.spawn('pawn', {});
+    cd.enroll(a.id);
+    expect(cd.draw(a.id)!.id).toBe(cd.draw(a.id)!.id);
   });
 
   it('确定性：同 seed 两次运行的抽卡序列 / 状态逐字相同', () => {
@@ -268,5 +304,46 @@ describe('gameplays/card-draw —— 只做抽卡', () => {
     k1.tick(1);
     expect(cd1.actor(a1.id)!.cardId).toBe('only1');
     expect(cd2.actor(a1.id)).toBeUndefined();
+  });
+
+  it('despawn 实体：card-draw 账本自动清理（不留僵尸数据），对当前卡发 onEnd(unenroll)', () => {
+    const { k, cd } = make({}, 17);
+    cd.register({ id: 'a', label: 'A', series: 's', weight: 1 });
+    const e = k.spawn('pawn', {});
+    cd.enroll(e.id);
+    k.tick(1);
+    expect(cd.actor(e.id)!.cardId).toBe('a');
+    const reasons: string[] = [];
+    cd.addOnEnd((_a, card, reason) => reasons.push(`${reason}:${card.id}`));
+    expect(k.despawn(e.id)).toBe(true);
+    expect(cd.actor(e.id)).toBeUndefined();
+    const ledger = (k.snapshot() as { slices: Record<string, { order: number[]; actors: Record<string, unknown> }> }).slices['card-draw'];
+    expect(ledger.order).toEqual([]);
+    expect(Object.keys(ledger.actors)).toEqual([]);
+    expect(reasons).toEqual(['unenroll:a']);
+    k.tick(1); // 已无账本：再 tick 不会踩空
+    expect(cd.actor(e.id)).toBeUndefined();
+  });
+
+  it('handoff 迁出（exportEntity → importEntity）：不触发 onEnd，账本保留当前卡跟着走', () => {
+    const mod = createCardDrawModule();
+    const kA = Kernel.create({ seed: 3, modules: [mod] });
+    const kB = Kernel.create({ seed: 3, modules: [mod] });
+    const cdA = getCardDraw(kA);
+    const cdB = getCardDraw(kB);
+    for (const cd of [cdA, cdB]) cd.register({ id: 'a', label: 'A', series: 's', weight: 1 });
+    const e = kA.spawn('pawn', { name: '搬家鼠' });
+    cdA.enroll(e.id);
+    kA.tick(1);
+    const ends: string[] = [];
+    cdA.addOnEnd((_a, card, reason) => ends.push(`${reason}:${card.id}`));
+    const pack = kA.exportEntity(e.id)!;
+    expect(ends).toEqual([]); // 迁移不是退出抽卡：不发 onEnd
+    expect(cdA.actor(e.id)).toBeUndefined(); // 源分片账本已摘走
+    const moved = kB.importEntity(pack);
+    expect(moved.name).toBe('搬家鼠');
+    expect(cdB.actor(e.id)!.cardId).toBe('a'); // 当前卡跟到新分片
+    kB.tick(1);
+    expect(cdB.actor(e.id)!.cardId).toBe('a');
   });
 });

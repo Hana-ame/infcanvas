@@ -19,10 +19,13 @@
  *  - 旧 `registerHook('cardWeight', …)` → `getCardDraw(k).addWeightHook(…)`（4 条逐条照搬）
  *  - 旧 `registerCard(...)` → `getCardDraw(k).register(...)`
  *  - 旧 `ctx.finishCard(p)` → card-draw 新增的 `finish(actorId)`（结束当前卡，下一 tick 重抽）
+ *  - 旧 spawnPawn（生成鼠 + enroll）→ 归 pawn 基座模块（src/gameplays/pawn）；本模块只 `addSpawnHook`
+ *    给新棋子补默认需求四维，不再自己 spawn / enroll（避免以后 pawn/combat/genetics 抢同一条命令）
  *  - 旧 `tuning.needs.*` → NeedsOptions 的默认值（与旧 src/sim/tuning/defaults/core.ts 同数）
  */
-import type { Entity, EntityTaskFn, GameplayModule, Kernel, SystemDef } from '../../engine';
+import type { EntityTaskFn, GameplayModule, Kernel, SystemDef } from '../../engine';
 import { getCardDraw } from '../card-draw';
+import { getPawn } from '../pawn';
 
 export const NEEDS_MODULE_ID = 'needs';
 
@@ -49,15 +52,8 @@ export interface NeedsOptions {
   initialFood?: number;
 }
 
-export interface SpawnPawnFields {
-  name?: string;
-  needs?: Partial<NeedsValues>;
-}
-
 /** 模块对外 API（k.api<NeedsApi>('needs') 取） */
 export interface NeedsApi {
-  /** 生成一只鼠（带 needs 字段并自动 enroll 进抽卡） */
-  spawnPawn(fields?: SpawnPawnFields): Entity;
   needsOf(eid: number): NeedsValues | undefined;
   /** 测试 / 调试用：直接改需求（自动 clamp 到 0..100） */
   setNeeds(eid: number, patch: Partial<NeedsValues>): boolean;
@@ -120,19 +116,20 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
 
   return {
     id: NEEDS_MODULE_ID,
-    requires: ['card-draw'],
+    // pawn = 棋子生命周期基座（生成 / 销毁 / enroll 都归它）；本模块只挂 addSpawnHook 给新棋子补默认四维
+    requires: ['card-draw', 'pawn'],
     parallelTasks: { 'needs.decay': needsDecayTask },
 
     setup(k: Kernel) {
       const cd = getCardDraw(k);
+      const pawn = getPawn(k);
       const stock = k.slice<NeedsSlice>(NEEDS_MODULE_ID, () => ({ food: opts.initialFood ?? 0 }));
 
-      function spawnPawn(fields: SpawnPawnFields = {}): Entity {
-        const needs: NeedsValues = { ...initialNeeds, ...(fields.needs ?? {}) };
-        const e = k.spawn('pawn', { name: fields.name ?? '鼠', needs });
-        cd.enroll(e.id);
-        return e;
-      }
+      // 新棋子默认带一份需求四维；spawnPawn 传进来的 needs（部分字段）覆盖默认值（旧 spawnPawn 的语义）
+      pawn.addSpawnHook((actor) => {
+        const partial = (actor.needs ?? {}) as Partial<NeedsValues>;
+        actor.needs = { ...initialNeeds, ...partial };
+      });
 
       function needsOf(eid: number): NeedsValues | undefined {
         const e = k.entity(eid);
@@ -237,13 +234,8 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
         },
       });
 
-      // ---- 命令：spawnPawn / addFood（给服务器 / Sequencer 的 TickCommand 用：target 某 shard） ----
-      k.onCommand('spawnPawn', (kk, args) => {
-        spawnPawn({
-          name: typeof args.name === 'string' ? args.name : undefined,
-          needs: args.needs && typeof args.needs === 'object' ? (args.needs as Partial<NeedsValues>) : undefined,
-        });
-      });
+      // ---- 命令：addFood（给服务器 / Sequencer 的 TickCommand 用：target 某 shard）。
+      //      生成棋子/销毁棋子的命令（spawnPawn）归 pawn 基座模块，不在这里 ----
       k.onCommand('addFood', (_kk, args) => {
         const n = Number(args.n);
         if (Number.isFinite(n)) stock.food += n;
@@ -251,7 +243,6 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
 
       // ---- API ----
       const api: NeedsApi = {
-        spawnPawn,
         needsOf,
         setNeeds(eid, patch) {
           const n = needsOf(eid);

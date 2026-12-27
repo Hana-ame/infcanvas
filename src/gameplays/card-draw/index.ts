@@ -4,7 +4,8 @@
  * 做什么（就这六件）：
  *  1. 卡注册表             register / card / cards
  *  2. 权重管线             base × ∏ weightHook × (0.5 + 有效熟练度 / 100)
- *  3. 候选过滤 + 轮盘赌     condition 通过且权重 > 0 的卡里按权重抽 1 张
+ *  3. 候选过滤 + 轮盘赌     condition 通过且权重 > 0 的卡里按权重抽 1 张（随机用无状态 k.rand('card-draw.draw', actor.id)：
+ *                           只跟 seed/tick/角色 id 有关，别的角色 enroll/迁移/销毁都不会让它的抽卡序列偏移）
  *  4. 承诺与到期           cardId / busyUntil / uses / 熟练度，每 tick 调 action，到期重抽
  *  5. 熟练度惰性衰减        读时按 (now - 上次触碰时间) × decay 折算，O(1)、不遍历
  *  6. 兜底卡 `_stun`        无候选 / 全被否决时的引擎安全网（权重 0、无动作）
@@ -107,7 +108,7 @@ export interface CardDrawApi {
    * 对旧卡发 onEnd('finished')，busyUntil 拨到当前时刻 → 下一 tick 立刻重抽。当前无卡返回 false。
    */
   finish(actorId: number): boolean;
-  /** 只跑「候选 + 权重 + 轮盘」：不 commit、不调钩子、不写熟练度。无候选返回 null */
+  /** 只跑「候选 + 权重 + 轮盘」：不 commit、不调钩子、不写熟练度。无候选返回 null（同一 tick 同一角色结果是同一个） */
   draw(actorId: number): CardDef | null;
 }
 
@@ -195,7 +196,9 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
           total += w;
         }
         if (cands.length === 0 || !(total > 0)) return null;
-        let r = k.rng() * total;
+        // 无状态随机：按 (seed, tick, 域, actor.id) 取值 —— 与别的角色、enroll 顺序、handoff 无关，别人怎么动都不偏自己的序列。
+        // 同一角色同一 tick 重复调用拿到同一个数（draw() 只是预览；behavior 里每个角色每 tick 至多抽一次）
+        let r = k.rand('card-draw.draw', actor.id) * total;
         for (let i = 0; i < cands.length; i++) {
           r -= ws[i];
           if (r <= 0) return cands[i];
@@ -228,6 +231,16 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
         }
         return true;
       }
+
+      // 实体被销毁（despawn / parallelForEach 的 $remove）：摘掉它的抽卡账本，别留僵尸数据。
+      // handoff 迁出时 handoffOut 已先把账本摘走并打包，这里查不到就跳过（迁入后抽卡账本照旧恢复）。
+      k.onDespawn((e) => {
+        const a = state.actors[e.id];
+        if (!a) return;
+        endCurrent(e, a, 'unenroll');
+        delete state.actors[e.id];
+        state.order = state.order.filter((x) => x !== e.id);
+      });
 
       // ---- 唯一的系统：抽卡（旧 behavior / stepPawn 的纯抽卡部分） ----
       const behavior: SystemDef = {

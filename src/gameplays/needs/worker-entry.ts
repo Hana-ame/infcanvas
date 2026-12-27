@@ -6,9 +6,10 @@
  */
 import type { GameplayModule } from '../../engine';
 import { createCardDrawModule } from '../card-draw';
+import { createPawnModule } from '../pawn';
 import { createNeedsModule, type NeedsOptions } from './index';
 
 export default function needsWorkerEntry(ctx: { shardId: string | null; config: unknown }): GameplayModule[] {
   const cfg = (ctx.config ?? {}) as { needs?: NeedsOptions } | null;
-  return [createCardDrawModule(), createNeedsModule(cfg?.needs ?? {})];
+  return [createCardDrawModule(), createPawnModule(), createNeedsModule(cfg?.needs ?? {})];
 }

@@ -112,6 +112,7 @@ var V4 = (() => {
   var tmp_playable_entry_exports = {};
   __export(tmp_playable_entry_exports, {
     Cluster: () => Cluster,
+    HANDOFF_COMMAND: () => HANDOFF_COMMAND,
     HANDOFF_KIND: () => HANDOFF_KIND,
     ID_STRIDE: () => ID_STRIDE,
     Kernel: () => Kernel,
@@ -120,10 +121,12 @@ var V4 = (() => {
     createCardDrawModule: () => createCardDrawModule,
     createKernelState: () => createKernelState,
     createNeedsModule: () => createNeedsModule,
+    createPawnModule: () => createPawnModule,
     deriveShardSeed: () => deriveShardSeed,
     entityRndStream: () => entityRndStream,
     getCardDraw: () => getCardDraw,
     getNeeds: () => getNeeds,
+    getPawn: () => getPawn,
     hashValue: () => hashValue,
     randStream: () => randStream,
     stableStringify: () => stableStringify,
@@ -223,6 +226,7 @@ var V4 = (() => {
     systemBatches = null;
     commands = /* @__PURE__ */ new Map();
     messageHandlers = /* @__PURE__ */ new Map();
+    despawnHooks = [];
     apis = /* @__PURE__ */ new Map();
     mounted = [];
     modulesById = /* @__PURE__ */ new Map();
@@ -296,7 +300,15 @@ var V4 = (() => {
       this.byId.delete(id);
       const i = this.state.entities.indexOf(entity);
       if (i >= 0) this.state.entities.splice(i, 1);
+      for (const h of this.despawnHooks) h(entity);
       return true;
+    }
+    /**
+     * 注册实体销毁回调（despawn 把实体从本内核摘掉之后调用，含 parallelForEach 的 $remove 与 handoff 迁出）。
+     * 玩法模块用它清理挂在实体 id 上的账本；回调里 k.entity(e.id) 已经取不到实体，e 是摘除前的快照引用。
+     */
+    onDespawn(fn) {
+      this.despawnHooks.push(fn);
     }
     entity(id) {
       return this.byId.get(id);
@@ -656,6 +668,8 @@ var V4 = (() => {
   }
 
   // src/engine/cluster.ts
+  var HANDOFF_COMMAND = "$handoff";
+  var HANDOFF_SEQ_BASE = -1e9;
   function compareHashes(local, remote) {
     const diffs = [];
     if (local.tick !== remote.tick) diffs.push(`tick: ${local.tick} \u2260 ${remote.tick}`);
@@ -700,6 +714,7 @@ var V4 = (() => {
     commandLog = [];
     _tick = 0;
     _droppedStale = 0;
+    nextHandoffSeq = HANDOFF_SEQ_BASE;
     constructor(opts) {
       this.seed = opts.seed >>> 0;
       const ids = opts.shards.map((s) => s.id);
@@ -729,6 +744,9 @@ var V4 = (() => {
       }
       c._tick = snap.tick;
       c.commandLog.push(...clone(snap.commandLog));
+      for (const cmd of c.commandLog) {
+        if (cmd.type === HANDOFF_COMMAND) c.nextHandoffSeq = Math.max(c.nextHandoffSeq, cmd.seq + 1);
+      }
       return c;
     }
     /** 当前公共 tick（下一次 Cluster.tick 处理的就是这个 tick 的命令） */
@@ -771,6 +789,7 @@ var V4 = (() => {
     tick(dt) {
       if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt \u5FC5\u987B\u662F\u6B63\u7684\u6709\u9650\u6570\uFF1A${dt}`);
       const T = this._tick;
+      this.applyPendingHandoffs(T);
       this.deliverInbox();
       this.applyCommands(T);
       for (const id of this.shardIds) this.kernels.get(id).tick(dt);
@@ -781,18 +800,27 @@ var V4 = (() => {
     async tickAsync(dt) {
       if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt \u5FC5\u987B\u662F\u6B63\u7684\u6709\u9650\u6570\uFF1A${dt}`);
       const T = this._tick;
+      this.applyPendingHandoffs(T);
       this.deliverInbox();
       this.applyCommands(T);
       for (const id of this.shardIds) await this.kernels.get(id).tickAsync(dt);
       this.routeOutboxes();
       this._tick = T + 1;
     }
-    /**
-     * 实体 handoff：把实体从 from shard 迁到 to shard（id 不变、模块状态随包）。
-     * 立刻生效于源 shard（摘除 + 逐模块 handoffOut 打包），消息直接路由进目标 pending（带源 shard 的 seq 序号），
-     * 目标 shard 在下一 tick 开头收编（HANDOFF_KIND → importEntity）。失败（没有实体 / 源=目标 / 未知目标）抛错且不动源状态。
-     */
-    handoff(from, to, eid) {
+    /** phase 0：执行本 tick 到期的保留 handoff 命令（源 shard 摘除并打包 → 进目标 pending → 稍后 deliverInbox 同 tick 收编） */
+    applyPendingHandoffs(T) {
+      const due = this.queue.filter((c) => c.type === HANDOFF_COMMAND && c.tick <= T);
+      for (const cmd of due) {
+        if (cmd.tick < T) throw new Error(`\u547D\u4EE4 tick ${cmd.tick} \u5DF2\u8FC7\u671F\uFF08\u5F53\u524D ${T}\uFF09`);
+        const idx = this.queue.indexOf(cmd);
+        if (idx >= 0) this.queue.splice(idx, 1);
+        const args = cmd.args ?? {};
+        this.performHandoff(String(args.from), String(args.to), Number(args.eid));
+        this.commandLog.push(cmd);
+      }
+    }
+    /** 真正的 handoff 效果：源 shard 立刻摘除实体并打包，HANDOFF 消息进目标 pending（带源 shard 的 seq） */
+    performHandoff(from, to, eid) {
       const src = this.kernel(from);
       this.kernel(to);
       if (from === to) throw new Error(`handoff \u6E90\u4E0E\u76EE\u6807\u76F8\u540C\uFF1A${from}`);
@@ -802,6 +830,21 @@ var V4 = (() => {
       const toEpoch = this.epochOf(to);
       target.push({ from, fromEpoch: src.state.epoch, toEpoch, kind: HANDOFF_KIND, data: packet, seq: src.state.outSeq++ });
       if (target.length > 1) target.sort(compareInbox);
+    }
+    /**
+     * 实体 handoff：立刻在源 shard 生效（摘除 + 逐模块打包），并记一条保留 TickCommand（tick = 当前待跑 tick）
+     * 进 commandLog：副本按帧收到同一条命令后在 phase 0 重放，离线重放 commandLog 也能逐位复现。
+     * 目标 shard 在下一 tick 开头收编（HANDOFF_KIND → importEntity）。失败（没有实体 / 源=目标 / 未知目标）抛错且不动源状态。
+     */
+    handoff(from, to, eid) {
+      this.performHandoff(from, to, eid);
+      this.commandLog.push({
+        tick: this._tick,
+        seq: this.nextHandoffSeq++,
+        target: from,
+        type: HANDOFF_COMMAND,
+        args: { from, to, eid }
+      });
     }
     /**
      * 重置 shard（搬机器 / 崩溃重载 / 换世界）：epoch +1，旧世代路由给它的在途消息全部作废。
@@ -865,6 +908,9 @@ var V4 = (() => {
       while (this.queue.length > 0 && this.queue[0].tick <= T) {
         const cmd = this.queue.shift();
         if (cmd.tick < T) throw new Error(`\u547D\u4EE4 tick ${cmd.tick} \u5DF2\u8FC7\u671F\uFF08\u5F53\u524D ${T}\uFF09`);
+        if (cmd.type === HANDOFF_COMMAND) {
+          throw new Error(`\u4FDD\u7559\u547D\u4EE4 ${HANDOFF_COMMAND} \u5E94\u7531 phase 0 \u5904\u7406\uFF08tick=${T}\uFF09`);
+        }
         if (cmd.target === "*") {
           for (const id of this.shardIds) this.kernels.get(id).command(cmd.type, cmd.args ?? {});
         } else {
@@ -953,7 +999,7 @@ var V4 = (() => {
             total += w;
           }
           if (cands.length === 0 || !(total > 0)) return null;
-          let r = k.rng() * total;
+          let r = k.rand("card-draw.draw", actor.id) * total;
           for (let i = 0; i < cands.length; i++) {
             r -= ws[i];
             if (r <= 0) return cands[i];
@@ -981,6 +1027,13 @@ var V4 = (() => {
           }
           return true;
         }
+        k.onDespawn((e) => {
+          const a = state.actors[e.id];
+          if (!a) return;
+          endCurrent(e, a, "unenroll");
+          delete state.actors[e.id];
+          state.order = state.order.filter((x) => x !== e.id);
+        });
         const behavior = {
           id: "card-draw.behavior",
           update(kk, dt) {
@@ -1108,6 +1161,42 @@ var V4 = (() => {
     };
   }
 
+  // src/gameplays/pawn/index.ts
+  var PAWN_MODULE_ID = "pawn";
+  function getPawn(k) {
+    return k.api(PAWN_MODULE_ID);
+  }
+  function createPawnModule(opts = {}) {
+    const initialFields = { ...opts.initialFields ?? {} };
+    const defaultName = opts.defaultName ?? "\u9F20";
+    return {
+      id: PAWN_MODULE_ID,
+      requires: ["card-draw"],
+      setup(k) {
+        const cd = getCardDraw(k);
+        const spawnHooks = [];
+        function spawnPawn(fields = {}) {
+          const e = k.spawn("pawn", { ...initialFields, name: defaultName, ...fields });
+          cd.enroll(e.id);
+          for (const h of spawnHooks) h(e, k);
+          return e;
+        }
+        k.onCommand("spawnPawn", (_kk, args) => {
+          spawnPawn({ ...args });
+        });
+        const api = {
+          spawnPawn,
+          despawnPawn: (eid) => k.despawn(eid),
+          pawns: () => k.entities("pawn"),
+          addSpawnHook: (fn) => {
+            spawnHooks.push(fn);
+          }
+        };
+        k.provide(PAWN_MODULE_ID, api);
+      }
+    };
+  }
+
   // src/gameplays/needs/index.ts
   var NEEDS_MODULE_ID = "needs";
   var DEFAULTS = {
@@ -1152,17 +1241,17 @@ var V4 = (() => {
     const initialNeeds = { ...DEFAULTS.initialNeeds, ...opts.initialNeeds ?? {} };
     return {
       id: NEEDS_MODULE_ID,
-      requires: ["card-draw"],
+      // pawn = 棋子生命周期基座（生成 / 销毁 / enroll 都归它）；本模块只挂 addSpawnHook 给新棋子补默认四维
+      requires: ["card-draw", "pawn"],
       parallelTasks: { "needs.decay": needsDecayTask },
       setup(k) {
         const cd = getCardDraw(k);
+        const pawn = getPawn(k);
         const stock = k.slice(NEEDS_MODULE_ID, () => ({ food: opts.initialFood ?? 0 }));
-        function spawnPawn(fields = {}) {
-          const needs = { ...initialNeeds, ...fields.needs ?? {} };
-          const e = k.spawn("pawn", { name: fields.name ?? "\u9F20", needs });
-          cd.enroll(e.id);
-          return e;
-        }
+        pawn.addSpawnHook((actor) => {
+          const partial = actor.needs ?? {};
+          actor.needs = { ...initialNeeds, ...partial };
+        });
         function needsOf(eid) {
           const e = k.entity(eid);
           return e ? e.needs : void 0;
@@ -1254,18 +1343,11 @@ var V4 = (() => {
             if (n.rest >= 98) cd.finish(actor.id);
           }
         });
-        k.onCommand("spawnPawn", (kk, args) => {
-          spawnPawn({
-            name: typeof args.name === "string" ? args.name : void 0,
-            needs: args.needs && typeof args.needs === "object" ? args.needs : void 0
-          });
-        });
         k.onCommand("addFood", (_kk, args) => {
           const n = Number(args.n);
           if (Number.isFinite(n)) stock.food += n;
         });
         const api = {
-          spawnPawn,
           needsOf,
           setNeeds(eid, patch) {
             const n = needsOf(eid);
@@ -1316,7 +1398,7 @@ var V4 = (() => {
 
   function specs() {
     return shardIds.map(function (id) {
-      return { id: id, modules: [V4.createCardDrawModule(), V4.createNeedsModule(cfg.needs || {})] };
+      return { id: id, modules: [V4.createCardDrawModule(), V4.createPawnModule(), V4.createNeedsModule(cfg.needs || {})] };
     });
   }
 

@@ -15,10 +15,11 @@ import { describe, expect, it } from 'vitest';
 import { Cluster, Kernel, type GameplayModule } from '../engine';
 import { createCardDrawModule, getCardDraw } from '../gameplays/card-draw';
 import { createNeedsModule, getNeeds, type NeedsValues } from '../gameplays/needs';
+import { createPawnModule, getPawn } from '../gameplays/pawn';
 import { NodeParallelExecutor } from '../server/parallel-node';
 
 function mk(): GameplayModule[] {
-  return [createCardDrawModule(), createNeedsModule()];
+  return [createCardDrawModule(), createPawnModule(), createNeedsModule()];
 }
 
 const fullNeeds = (p: Partial<NeedsValues> = {}): NeedsValues => ({ food: 90, rest: 90, mood: 70, san: 90, ...p });
@@ -67,7 +68,7 @@ describe('gameplays/needs —— 权重钩子（需求只推权重，不是强�
     cd.register({ id: 'probe_social', label: '探针社交', series: 'social', weight: 2 });
     cd.register({ id: 'probe_fight', label: '探针战斗', series: 'fight', weight: 2 });
 
-    const e = needs.spawnPawn({ name: 'p', needs: fullNeeds() });
+    const e = getPawn(k).spawnPawn({ name: 'p', needs: fullNeeds() });
     // 注意：card-draw 权重管线含熟练度因子 0.5 + 0/100 = 0.5（初次未练过）
     expect(cd.cardWeight(e.id, 'eat')).toBeCloseTo(8 * 1 * 0.5, 9); // food 90 → ×1
     expect(cd.cardWeight(e.id, 'sleep')).toBeCloseTo(6 * 1 * 0.5, 9); // rest 90 → ×1，san 90 → ×1
@@ -109,13 +110,13 @@ describe('gameplays/needs —— 权重钩子（需求只推权重，不是强�
   it('自然抽卡：饿了且有存粮 → eat 在候选里；没存粮 → eat 进不了候选（只有 wander）', () => {
     const k1 = Kernel.create({ seed: 5, modules: mk() });
     getNeeds(k1).addFood(1);
-    const e1 = getNeeds(k1).spawnPawn({ needs: fullNeeds({ food: 40 }) });
+    const e1 = getPawn(k1).spawnPawn({ needs: fullNeeds({ food: 40 }) });
     const cand1 = getCardDraw(k1).draw(e1.id);
     expect(cand1).not.toBeNull();
     expect(['eat', 'wander']).toContain(cand1!.id);
 
     const k2 = Kernel.create({ seed: 5, modules: mk() });
-    const e2 = getNeeds(k2).spawnPawn({ needs: fullNeeds({ food: 40 }) }); // 没存粮
+    const e2 = getPawn(k2).spawnPawn({ needs: fullNeeds({ food: 40 }) }); // 没存粮
     const cand2 = getCardDraw(k2).draw(e2.id);
     expect(cand2?.id).toBe('wander'); // eat 的 condition 因 stock.food = 0 为 false
   });
@@ -127,7 +128,7 @@ describe('gameplays/needs —— eat / sleep 种子卡', () => {
     const needs = getNeeds(k);
     const cd = getCardDraw(k);
     needs.addFood(2);
-    const e = needs.spawnPawn({ needs: fullNeeds({ food: 50, mood: 70 }) });
+    const e = getPawn(k).spawnPawn({ needs: fullNeeds({ food: 50, mood: 70 }) });
     expect(cd.forceCard(e.id, 'eat')).toBe(true);
 
     await k.tickAsync(1); // time 0 → 1：先跑 card-draw.behavior（eat 动作），再跑 needs.decay.sys
@@ -141,15 +142,18 @@ describe('gameplays/needs —— eat / sleep 种子卡', () => {
     expect(cd.actor(e.id)!.cardId).toBeNull();
     expect(cd.actor(e.id)!.busyUntil).toBeLessThanOrEqual(k.state.time);
 
-    await k.tickAsync(0.5); // time 1 → 1.5：now ≥ busyUntil → 重抽
-    expect(cd.actor(e.id)!.cardId).not.toBeNull();
+    await k.tickAsync(0.5); // time 1 → 1.5：now ≥ busyUntil → 重抽（抽到 eat 就立刻再吃一口收工；抽到别的卡就挂着）
+    const a = cd.actor(e.id)!;
+    const totalUses = Object.values(a.uses).reduce((s, n) => s + n, 0);
+    expect(totalUses).toBe(2); // 强塞的 eat 一次 + 重抽承诺一次（不再卡在 eat 的 4s 卡期里）
+    expect(a.cardId !== null || needs.food() === 0).toBe(true);
   });
 
   it('sleep：rest < 70 才进候选；每秒 +3（旧 sleepRestWild）；rest ≥ 98 提前收工', async () => {
     const k = Kernel.create({ seed: 10, modules: mk() });
     const needs = getNeeds(k);
     const cd = getCardDraw(k);
-    const e = needs.spawnPawn({ needs: fullNeeds({ rest: 50 }) });
+    const e = getPawn(k).spawnPawn({ needs: fullNeeds({ rest: 50 }) });
 
     expect(cd.forceCard(e.id, 'sleep')).toBe(true);
     await k.tickAsync(1);
@@ -178,7 +182,7 @@ describe('gameplays/needs —— 确定性 / 快照续跑 / 并行一致', () =>
     const needs = getNeeds(k);
     needs.addFood(5);
     for (let i = 0; i < 6; i++) {
-      needs.spawnPawn({ name: 'p' + i, needs: fullNeeds({ food: 40 + i * 5, rest: 40 + i * 5, mood: 60 + i, san: 50 + i * 5 }) });
+      getPawn(k).spawnPawn({ name: 'p' + i, needs: fullNeeds({ food: 40 + i * 5, rest: 40 + i * 5, mood: 60 + i, san: 50 + i * 5 }) });
     }
   }
 
@@ -223,7 +227,7 @@ describe('gameplays/needs —— 确定性 / 快照续跑 / 并行一致', () =>
       for (const k of [inlineK, poolK]) {
         const needs = getNeeds(k);
         needs.addFood(3);
-        for (let i = 0; i < 5; i++) needs.spawnPawn({ name: 'w' + i, needs: fullNeeds({ food: 50 + i, rest: 50 }) });
+        for (let i = 0; i < 5; i++) getPawn(k).spawnPawn({ name: 'w' + i, needs: fullNeeds({ food: 50 + i, rest: 50 }) });
       }
       for (let i = 0; i < 5; i++) {
         await inlineK.tickAsync(0.5);

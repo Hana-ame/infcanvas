@@ -3,7 +3,8 @@
  *
  * 它只做五件事（除此之外的一切 —— 抽卡、需求、战斗、建筑 —— 都是玩法模块）：
  *  1. state      —— 纯 JSON 数据（见 state.ts），可快照可续跑
- *  2. entities   —— spawn / despawn / entity / entities(kind)：只认 id / kind 两个字段
+ *  2. entities   —— spawn / despawn / entity / entities(kind)：只认 id / kind 两个字段；
+ *                    despawn 摘除实体后逐条调 onDespawn 钩子（玩法在这里清自己的账本，别留僵尸数据）
  *  3. systems    —— 所有逻辑的唯一执行面：注册为系统，按 after 依赖拓扑排序后每 tick 顺序执行
  *  4. commands   —— 玩家 / 系统输入的唯一入口：command(type, args) → 注册的 handler
  *  5. rng        —— 随机：k.rand(domain, ...keys) 无状态计数器式（并行安全）＋ k.rng() 单流 mulberry32（兼容串行）
@@ -115,6 +116,7 @@ export class Kernel {
   private systemBatches: SystemDef[][] | null = null;
   private readonly commands = new Map<string, CommandHandler>();
   private readonly messageHandlers = new Map<string, MessageHandler>();
+  private readonly despawnHooks: ((e: Entity) => void)[] = [];
   private readonly apis = new Map<string, unknown>();
   private readonly mounted: string[] = [];
   private readonly modulesById = new Map<string, GameplayModule>();
@@ -201,7 +203,16 @@ export class Kernel {
     this.byId.delete(id);
     const i = this.state.entities.indexOf(entity);
     if (i >= 0) this.state.entities.splice(i, 1);
+    for (const h of this.despawnHooks) h(entity);
     return true;
+  }
+
+  /**
+   * 注册实体销毁回调（despawn 把实体从本内核摘掉之后调用，含 parallelForEach 的 $remove 与 handoff 迁出）。
+   * 玩法模块用它清理挂在实体 id 上的账本；回调里 k.entity(e.id) 已经取不到实体，e 是摘除前的快照引用。
+   */
+  onDespawn(fn: (e: Entity) => void): void {
+    this.despawnHooks.push(fn);
   }
 
   entity(id: number): Entity | undefined {
