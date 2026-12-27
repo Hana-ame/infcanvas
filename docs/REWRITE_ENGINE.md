@@ -529,3 +529,34 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 | core 文档口径与分支拆分后的实际不符 | 修订 §6.15/§6.16：core 分支保留纯引擎历史 `a27d84f → 8d4f9f0 → e24acbc`，玩法与边界扫描扩展在 `rewrite/v4-gameplays`；core 验证口径 81 files / 754 passed | 本文件、`docs/PROGRESS.md` |
 
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **81 files / 754 passed**（纯引擎分支，用例数不变：3 个 P2 收尾不改变用例条数）。
+
+### 6.18 Gemini 第五轮复审后的第一梯队加固：分布式 epoch 围栏 / 背压 / Token 鉴权 / Worker 超时（2026-12-27 追加）
+
+**背景**：Gemini 第五轮复审验收 `abb25ef` 仍为 P0=0 / P1=0，可作独立旁路合入；新记录 `stateEpoch` 在 `handoff()/restore()` 的首个 `await` 前未递增导致并发快照可拍到撕裂态（P2），并给出第一梯队加固计划 P1-1~P1-4；本批全部实施并补 16 例回归（`src/__tests__/engine-hardening.test.ts`）。
+
+| 项 | 问题 | 修法 | 落点 |
+|---|---|---|---|
+| P1-1 分布式 epoch 围栏 + `resetShard` | `ShardedCluster` 的 `fromEpoch/toEpoch` 写死 0，`resetShard` 在分布式后端缺失；旧世代在途消息可能被新世界误收编；Sequencer 无重置入口 | `shard-core`：`info/step/exportEntity/loadState` 返回 `epoch`，`step` 按当前 epoch 过滤 inbox，新增 `resetShard` op（`epoch=old+1`，给 state 续跑否则原/新 seed 重开且保持 idBase，`build` 支持 seed 覆盖）；`ShardedCluster`：`shardEpochs`/`_droppedStale` 字段、`initHashes` 读 epoch、`epochOf(id)`/`droppedStaleCount`、phase 0 / outbox / `handoff()` 用真实 epoch 盖章、tick phase 1 与 `stepReply` 更新并过滤过期消息、`restore` 记录 epoch、新增 `resetShard(id,{seed?,state?})`（健康/存在校验、stateEpoch++ 前后各一次、旧 pending 清空计入 droppedStale、失败置 `_fault`）；`Sequencer.resetShard` 走串行队列并在成功后向在线客户端重推快照 | `src/server/shard-core.ts`、`src/server/shard-cluster.ts`、`src/server/sequencer.ts` |
+| P1-2 慢客户端背压与上限 | 单连接发送缓冲无限堆积会拖住权威广播循环；WS 超大消息/高频突发命令可打爆内存或饿死 tick；TCP 写缓冲与回复缓冲缺上限 | `SequencerOptions` 增 `maxPayloadBytes`（默认 256KiB，传给 `WebSocketServer`）、`maxClientBufferedBytes`（默认 4MiB）、`maxPendingCmdsPerClient`（默认 64）；抽 `sendToClient` 检查 `ws.bufferedAmount` 超限移除并 `close(1008,'slow client')`（超 2 倍 `terminate()`）、`ws.send` 包 try/catch；step/restore/resetShard/sendSnapshot/reply 全走它；`onClientMessage` 用 `WeakMap` 记每连接在途排队命令数，超限直接回 `ack:false '命令队列过载'`；`shard-server.writeReply` 检查 `socket.writableLength`（默认 64MB，可配 `maxWriteBytes`）超限 destroy；`RpcShardClient` 回复缓冲上限可配（`maxReplyBufChars`） | `src/server/sequencer.ts`、`src/server/shard-server.ts`、`src/server/remote-cluster.ts` |
+| P1-3 WS + Shard TCP 共享 Token 鉴权 + 跨机 fail-closed | WS 与 shard TCP 无鉴权；非回环地址无 Token 明文监听/连接会裸奔 | `SequencerOptions` 增 `authToken?`/`host?`/`allowInsecureRemote?`；握手校验 `Authorization: Bearer` 优先、回退 `?token=`（`timingSafeEqualStr`），失败 `close(1008,'unauthorized')` 不发快照；`SequencerClientOptions` 增 `token?` 放请求头；`Sequencer.start` 非回环无 Token 且未显式 `allowInsecureRemote` 直接拒绝；`shard-server` 读 `SHARD_AUTH_TOKEN` 环境变量（不走 argv JSON），启用后首条消息必须 `auth` 且 `timingSafeEqualStr` 通过，未鉴权 op 拒绝，非回环无 Token 启动拒绝；`RpcShardClient` 建连后先完成 `auth` 往返才 resolve，断线重连自动重鉴权；`RemoteClusterOptions`/`spawnShardProcess(es)` 增 `authToken`（经 env 传子进程）与 `allowInsecureRemote`；`Sequencer(remoteShards)` 透传同一 Token | `src/server/sequencer.ts`、`src/server/shard-server.ts`、`src/server/remote-cluster.ts`、`src/server/shard-process.ts` |
+| P1-4 WorkerCluster RPC 超时 + abb25ef 遗留两行 | worker 线程内任务卡死不返回时 `call()` 永久挂起；`handoff()/restore()` 的 `stateEpoch` 在首个 await 前未递增，并发 snapshot 可拍到撕裂态 | `ShardWorker` 每个 rid 挂 `timeoutMs` timer：超时置 `dead`、reject ready 与全部 waiters、`terminate()`；settle/close/exit 清 timer；`WorkerClusterOptions` 增 `timeoutMs?`（默认 10000）；`ShardedCluster.handoff()`/`restore()` 在参数/完整性校验通过后、首个 await 前各补一次 `stateEpoch++`（结束后仍递增） | `src/server/cluster-worker.ts`、`src/server/shard-cluster.ts` |
+
+**新增测试**：`src/__tests__/engine-hardening.test.ts` 16 例：
+1. `WorkerCluster.resetShard` 世代 +1 / pending 作废计数 / 指纹与进程内 `Cluster` 逐位一致 / 新消息盖 `toEpoch=1` 章；
+2. `ShardedCluster.tick` 投递时过期 `toEpoch` 消息丢弃并计入 `droppedStaleCount`；
+3. `Sequencer.resetShard` 经串行队列执行、向在线客户端重推快照、副本继续逐帧对账；
+4. 同 tick 并发 `handoff` 使进行中的 `snapshot()` 作废；
+5. 同 tick 并发 `restore` 使进行中的 `snapshot()` 作废；
+6. `SequencerClient.close()` 立即拒绝在途 `send` ack（不等超时）；
+7. `ws.send` 同步抛错立刻 reject 并清空 `acks`，后续命令仍可用；
+8. 慢客户端（发送缓冲超上限）被 `close(1008,'slow client')` + `terminate()` 踢掉，其他客户端照常收帧对账；
+9. WS 单条消息超过 `maxPayloadBytes` 连接被拒，服务器仍健康；
+10. 单连接高频突发命令超过 `maxPendingCmdsPerClient`：超出部分返回 `ack:false '命令队列过载'`（2 接受 / 4 拒绝）；
+11. `shard-server.writeReply` 写缓冲超限 destroy + `RpcShardClient` 回复缓冲小阈值丢弃连接；
+12. `Sequencer` Token：无/错 token 1008 拒且无快照；Bearer 与 `?token=` 正确通过；
+13. `Sequencer(remoteShards)` + `shard-server` 共享 Token：未鉴权/错 token 被拒；杀进程重启同端口后 `restore` 自动重连重鉴权并恢复，客户端快照追平继续对账；
+14. 非回环地址无 Token fail-closed：`Sequencer` / `RemoteCluster` / `shard-server` 启动都拒绝；
+15. `WorkerCluster` RPC 超时快速拒绝并隔离；
+16. `Sequencer.restore` 覆盖 `workerShards` 后端：故障恢复后重推快照、副本继续对账。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **82 files / 770 passed**（纯引擎分支 `rewrite/v4-core`，基线 81/754 + 本批新增 16 例）。

@@ -9,17 +9,34 @@
  * 部署到别的机器：把那台机器的 IP 作为 host 启动本进程，主进程（RemoteCluster）用 host:port 连过来即可。
  */
 import { createServer, type AddressInfo, type Socket } from 'node:net';
+import { timingSafeEqualStr } from './auth';
 import { createShardCore, type ShardCore, type ShardInit } from './shard-core';
 
 export interface ShardServerConfig extends Omit<ShardInit, 'state' | 'extraInfo'> {
   host?: string;
   port?: number;
+  /** 允许非回环地址在无 Token 下明文监听（仅测试/内网隔离环境显式开启；缺省 fail-closed） */
+  allowInsecureRemote?: boolean;
+  /** 单连接写缓冲上限（字节，缺省 64MB；超限直接断开慢连接） */
+  maxWriteBytes?: number;
 }
 
 const MAX_INPUT_CHARS = 64 * 1024 * 1024;
+export const DEFAULT_MAX_WRITE_BYTES = 64 * 1024 * 1024;
 
-function writeReply(socket: Socket, msg: unknown): void {
+/** Unix 本地/回环地址判定：非回环默认要求 Token（fail-closed） */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase();
+  return h === '127.0.0.1' || h === '::1' || h === 'localhost';
+}
+
+export function writeReply(socket: Socket, msg: unknown, maxWriteBytes = DEFAULT_MAX_WRITE_BYTES): void {
   if (socket.destroyed || !socket.writable) return;
+  if (socket.writableLength > maxWriteBytes) {
+    // 慢客户端写缓冲堆积超限：直接断开，避免它拖住 shard 的回复循环
+    socket.destroy();
+    return;
+  }
   try {
     socket.write(JSON.stringify(msg) + '\n');
   } catch {
@@ -27,24 +44,51 @@ function writeReply(socket: Socket, msg: unknown): void {
   }
 }
 
-async function handleLine(socket: Socket, core: ShardCore, line: string): Promise<void> {
-  let msg: { rid?: number; op: string; [k: string]: unknown };
+async function handleLine(
+  socket: Socket,
+  core: ShardCore,
+  line: string,
+  authToken: string | null,
+  maxWriteBytes: number,
+  authed: WeakSet<Socket>,
+): Promise<void> {
+  let msg: { rid?: number; op: string; token?: unknown; [k: string]: unknown };
   try {
-    msg = JSON.parse(line) as { rid?: number; op: string; [k: string]: unknown };
+    msg = JSON.parse(line) as { rid?: number; op: string; token?: unknown; [k: string]: unknown };
   } catch {
     return;
   }
   try {
+    if (authToken) {
+      if (msg.op === 'auth') {
+        const provided = typeof msg.token === 'string' ? msg.token : '';
+        if (!timingSafeEqualStr(authToken, provided)) throw new Error('shard 鉴权失败');
+        authed.add(socket);
+        writeReply(socket, { rid: msg.rid, ok: true, result: { ok: true } }, maxWriteBytes);
+        return;
+      }
+      if (!authed.has(socket)) throw new Error('未鉴权：需先发送 auth');
+    }
     const result = await core.handle(msg);
-    writeReply(socket, { rid: msg.rid, ok: true, result });
+    writeReply(socket, { rid: msg.rid, ok: true, result }, maxWriteBytes);
   } catch (err) {
-    writeReply(socket, { rid: msg.rid, ok: false, error: err instanceof Error ? err.message : String(err) });
+    writeReply(socket, { rid: msg.rid, ok: false, error: err instanceof Error ? err.message : String(err) }, maxWriteBytes);
   }
 }
 
 async function main(): Promise<void> {
   const cfg = JSON.parse(process.argv[2] ?? '{}') as ShardServerConfig;
+  const host = cfg.host ?? '127.0.0.1';
+  // Token 只从环境变量读，不经 argv JSON（避免出现在 ps / 进程列表）
+  const authToken =
+    process.env.SHARD_AUTH_TOKEN && process.env.SHARD_AUTH_TOKEN.length > 0 ? process.env.SHARD_AUTH_TOKEN : null;
+  if (!isLoopbackHost(host) && !authToken && !cfg.allowInsecureRemote) {
+    throw new Error(`拒绝在非回环地址 ${host} 无 Token 明文监听（请设 SHARD_AUTH_TOKEN，或显式 allowInsecureRemote）`);
+  }
+  const maxWriteBytes =
+    cfg.maxWriteBytes !== undefined && cfg.maxWriteBytes > 0 ? cfg.maxWriteBytes : DEFAULT_MAX_WRITE_BYTES;
   const core = await createShardCore({ ...cfg, extraInfo: () => ({ pid: process.pid }) });
+  const authed = new WeakSet<Socket>();
 
   const server = createServer((socket: Socket) => {
     socket.setEncoding('utf8');
@@ -60,13 +104,12 @@ async function main(): Promise<void> {
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
-        if (line) void handleLine(socket, core, line);
+        if (line) void handleLine(socket, core, line, authToken, maxWriteBytes, authed);
       }
     });
     socket.on('error', () => {});
   });
 
-  const host = cfg.host ?? '127.0.0.1';
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(cfg.port ?? 0, host, () => resolve());
@@ -82,7 +125,11 @@ async function main(): Promise<void> {
   process.on('SIGINT', exit);
 }
 
-main().catch((err) => {
-  process.stdout.write(JSON.stringify({ ready: false, error: err instanceof Error ? err.message : String(err) }) + '\n');
-  process.exit(1);
-});
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1])) {
+  main().catch((err) => {
+    process.stdout.write(JSON.stringify({ ready: false, error: err instanceof Error ? err.message : String(err) }) + '\n');
+    process.exit(1);
+  });
+}

@@ -17,7 +17,7 @@
  *
  * 测试模式：autoTick:false 时不起定时器，由测试显式 await seq.step()（无时序抖动，确定性可断言）。
  */
-import { createServer, type Server as HttpServer } from 'node:http';
+import { createServer, type IncomingMessage, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
@@ -26,9 +26,11 @@ import {
   HANDOFF_COMMAND,
   type ClusterHashes,
   type ClusterSnapshot,
+  type KernelState,
   type ShardSpec,
   type TickCommand,
 } from '../engine';
+import { extractToken, timingSafeEqualStr } from './auth';
 import { WorkerCluster, type WorkerShardSpec } from './cluster-worker';
 import { RemoteCluster, type RemoteShardSpec } from './remote-cluster';
 
@@ -48,6 +50,8 @@ export interface SequencerAuthority {
   snapshot(): ClusterSnapshot | Promise<ClusterSnapshot>;
   /** 可选：从快照原地恢复（Cluster / ShardedCluster 都提供）；Sequencer.restore 统一调用 */
   restore?(snap: ClusterSnapshot): void | Promise<void>;
+  /** 可选：重置单个 shard（Cluster / ShardedCluster 都提供）；成功后 Sequencer 向在线副本重推快照 */
+  resetShard?(id: string, opts?: { seed?: number; state?: KernelState }): unknown | Promise<unknown>;
   appliedCommands(): readonly TickCommand[];
   terminate?(): Promise<void>;
 }
@@ -68,8 +72,20 @@ export interface SequencerOptions {
   autoTick?: boolean;
   /** 监听端口，缺省 0（随机空闲端口） */
   port?: number;
+  /** 监听地址，缺省 127.0.0.1 */
+  host?: string;
   /** 允许的命令 type 白名单（不给 = 不限制，原型用） */
   allowCommands?: readonly string[];
+  /** 可选共享 Token：配了则 WS 握手必须带 Authorization: Bearer <token> 或 ?token=<token>；remoteShards 也用同一 Token 与 shard-server 握手；缺省不鉴权（本机开发） */
+  authToken?: string;
+  /** 显式允许 remoteShards 非回环地址无 Token 连接（缺省 fail-closed） */
+  allowInsecureRemote?: boolean;
+  /** 单条 WS 消息负载上限（字节），缺省 256 KiB */
+  maxPayloadBytes?: number;
+  /** 单连接发送缓冲上限（字节，ws.bufferedAmount），超限踢慢客户端，缺省 4 MiB */
+  maxClientBufferedBytes?: number;
+  /** 单连接排队中（未处理完）的命令上限，超限直接回 ack 过载，缺省 64 */
+  maxPendingCmdsPerClient?: number;
 }
 
 /** 一个 tick 的广播帧：tick = 刚应用的 tick（= 其中命令的 tick 字段）；hashes.tick = 应用后的 cluster tick（tick+1） */
@@ -102,6 +118,12 @@ export class Sequencer {
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<WebSocket>();
   private readonly allow: Set<string> | null;
+  private readonly host: string;
+  private readonly authToken: string | null;
+  private readonly maxClientBufferedBytes: number;
+  private readonly maxPendingCmdsPerClient: number;
+  /** 每连接已入队尚未处理完的命令数（防单连接高频突发饿死 tick） */
+  private readonly pendingCmds = new WeakMap<WebSocket, number>();
   private nextSeq = 1;
   private timer: ReturnType<typeof setInterval> | null = null;
   private _port = 0;
@@ -118,12 +140,19 @@ export class Sequencer {
     this.authority = authority;
     this.dt = opts.dt ?? 0.1;
     this.allow = opts.allowCommands ? new Set(opts.allowCommands) : null;
+    this.host = opts.host ?? '127.0.0.1';
+    this.authToken = opts.authToken && opts.authToken.length > 0 ? opts.authToken : null;
+    this.maxClientBufferedBytes = Math.max(1, opts.maxClientBufferedBytes ?? 4 * 1024 * 1024);
+    this.maxPendingCmdsPerClient = Math.max(1, opts.maxPendingCmdsPerClient ?? 64);
     this.http = createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('infcanvas sequencer: websocket only\n');
     });
-    this.wss = new WebSocketServer({ server: this.http });
-    this.wss.on('connection', (ws) => this.onConnection(ws));
+    this.wss = new WebSocketServer({
+      server: this.http,
+      maxPayload: Math.max(1, opts.maxPayloadBytes ?? 256 * 1024),
+    });
+    this.wss.on('connection', (ws, req) => this.onConnection(ws, req));
   }
 
   /**
@@ -135,16 +164,27 @@ export class Sequencer {
     if (modes !== 1) {
       throw new Error('Sequencer.start 需要且只能给 shards（进程内）/ workerShards（线程）/ remoteShards（独立进程）之一');
     }
+    const host = opts.host ?? '127.0.0.1';
+    const loop = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+    if (!loop && !(opts.authToken && opts.authToken.length > 0) && !opts.allowInsecureRemote) {
+      throw new Error(`拒绝在非回环地址 ${host} 无 Token 启动 Sequencer（配置 authToken，或显式 allowInsecureRemote）`);
+    }
     let authority: SequencerAuthority;
     if (opts.workerShards) authority = await WorkerCluster.create({ seed: opts.seed, shards: opts.workerShards });
-    else if (opts.remoteShards) authority = await RemoteCluster.create({ seed: opts.seed, shards: opts.remoteShards });
+    else if (opts.remoteShards)
+      authority = await RemoteCluster.create({
+        seed: opts.seed,
+        shards: opts.remoteShards,
+        authToken: opts.authToken,
+        allowInsecureRemote: opts.allowInsecureRemote,
+      });
     else authority = Cluster.create({ seed: opts.seed, shards: opts.shards! });
 
     const seq = new Sequencer(authority, opts);
     try {
       await new Promise<void>((resolve, reject) => {
         seq.http.once('error', reject);
-        seq.http.listen(opts.port ?? 0, '127.0.0.1', () => resolve());
+        seq.http.listen(opts.port ?? 0, seq.host, () => resolve());
       });
     } catch (err) {
       await authority.terminate?.();
@@ -174,7 +214,8 @@ export class Sequencer {
   }
 
   get url(): string {
-    return `ws://127.0.0.1:${this._port}`;
+    const h = this.host === '0.0.0.0' || this.host === '::' ? '127.0.0.1' : this.host;
+    return `ws://${h}:${this._port}`;
   }
 
   /** 权威集群（测试可直接断言；线上应只经网络观测） */
@@ -221,9 +262,7 @@ export class Sequencer {
       this.lastFrame.current = frame;
       const msg: ServerMsg = { t: 'frame', ...frame };
       const raw = JSON.stringify(msg);
-      for (const ws of this.clients) {
-        if (ws.readyState === WebSocket.OPEN) ws.send(raw);
-      }
+      for (const ws of this.clients) this.sendToClient(ws, raw);
       return frame;
     });
   }
@@ -264,10 +303,61 @@ export class Sequencer {
         hashes: this.authority.hashes(),
       };
       const raw = JSON.stringify(msg);
-      for (const ws of this.clients) {
-        if (ws.readyState === WebSocket.OPEN) ws.send(raw);
-      }
+      for (const ws of this.clients) this.sendToClient(ws, raw);
     });
+  }
+
+  /**
+   * 重置单个 shard（epoch +1）：走串行队列，成功后向在线副本重推全量快照（否则副本无法得知这次重置）。
+   */
+  resetShard(id: string, opts: { seed?: number; state?: KernelState } = {}): Promise<void> {
+    return this.enqueue(async () => {
+      if (!this.authority.resetShard) throw new Error('当前权威后端不支持 resetShard');
+      await this.authority.resetShard(id, opts);
+      this.lastFrame.current = null;
+      const msg: ServerMsg = {
+        t: 'snapshot',
+        dt: this.dt,
+        snapshot: clone(await this.authority.snapshot()),
+        hashes: this.authority.hashes(),
+      };
+      const raw = JSON.stringify(msg);
+      for (const ws of this.clients) this.sendToClient(ws, raw);
+    });
+  }
+
+  /** 安全发送：慢客户端（发送缓冲超上限）直接移除并踢掉，避免拖垮权威循环；发送异常同样清理 */
+  private sendToClient(ws: WebSocket, raw: string): boolean {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    const buffered = ws.bufferedAmount;
+    if (buffered > this.maxClientBufferedBytes) {
+      this.clients.delete(ws);
+      try {
+        ws.close(1008, 'slow client');
+      } catch {
+        /* ignore */
+      }
+      if (buffered > this.maxClientBufferedBytes * 2) {
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+      }
+      return false;
+    }
+    try {
+      ws.send(raw);
+      return true;
+    } catch {
+      this.clients.delete(ws);
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
+      return false;
+    }
   }
 
   async stop(): Promise<void> {
@@ -283,7 +373,21 @@ export class Sequencer {
 
   // ================= 连接处理 =================
 
-  private onConnection(ws: WebSocket): void {
+  private onConnection(ws: WebSocket, req: IncomingMessage): void {
+    if (this.authToken) {
+      const hdr = req.headers.authorization;
+      let provided: string | null = null;
+      if (typeof hdr === 'string' && /^Bearer\s+/i.test(hdr)) provided = hdr.replace(/^Bearer\s+/i, '').trim();
+      if (provided === null) provided = extractToken(req.url ?? '');
+      if (provided === null || !timingSafeEqualStr(this.authToken, provided)) {
+        try {
+          ws.close(1008, 'unauthorized');
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+    }
     ws.on('close', () => this.clients.delete(ws));
     ws.on('error', () => this.clients.delete(ws));
     ws.on('message', (data) => this.onClientMessage(ws, data.toString()));
@@ -303,8 +407,7 @@ export class Sequencer {
           hashes: this.authority.hashes(),
         };
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(msg));
-          this.clients.add(ws);
+          if (this.sendToClient(ws, JSON.stringify(msg))) this.clients.add(ws);
         }
       });
     } catch (err) {
@@ -327,8 +430,14 @@ export class Sequencer {
     }
     if (msg.t !== 'cmd') return;
     const reply = (m: ServerMsg): void => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m));
+      this.sendToClient(ws, JSON.stringify(m));
     };
+    const pending = this.pendingCmds.get(ws) ?? 0;
+    if (pending >= this.maxPendingCmdsPerClient) {
+      reply({ t: 'ack', id: msg.id, ok: false, error: '命令队列过载' });
+      return;
+    }
+    this.pendingCmds.set(ws, pending + 1);
     // 命令接收也进串行队列：如果此刻 step() 正在 await 远端分片，就等这一帧跑完、_tick 前进后再分配 tick，
     // 不会把命令贴到已经被抽空的旧 tick 上变成过期命令。
     void this.enqueue(() => {
@@ -346,6 +455,10 @@ export class Sequencer {
         reply({ t: 'ack', id: msg.id, ok: true, tick, seq });
       } catch (err) {
         reply({ t: 'ack', id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        const cur = this.pendingCmds.get(ws) ?? 0;
+        if (cur <= 1) this.pendingCmds.delete(ws);
+        else this.pendingCmds.set(ws, cur - 1);
       }
     });
   }
@@ -358,6 +471,8 @@ export interface SequencerClientOptions {
   specs: readonly ShardSpec[];
   /** 等快照 / 等 ack / 等帧的超时（毫秒），缺省 8000 */
   timeoutMs?: number;
+  /** 与服务端 authToken 对应的共享 Token（放 Authorization: Bearer 请求头，避免出现在 URL/日志） */
+  token?: string;
 }
 
 export interface ReplicaCheck {
@@ -410,7 +525,7 @@ export class SequencerClient {
 
   static async connect(url: string, opts: SequencerClientOptions): Promise<SequencerClient> {
     const timeoutMs = opts.timeoutMs ?? 8000;
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(url, opts.token ? { headers: { authorization: `Bearer ${opts.token}` } } : undefined);
     const client = new SequencerClient(ws, opts.specs, timeoutMs);
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`等待 Sequencer 快照超时（${timeoutMs}ms）`)), timeoutMs);

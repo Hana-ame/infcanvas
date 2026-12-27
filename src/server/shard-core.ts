@@ -7,12 +7,13 @@
  *
  * 协议（每请求带 rid，由传输层剥离/回填）：
  *   { op:'info' }                                  → { hash, tick, epoch, pid, ...extraInfo }
- *   { op:'step', dt, inbox, commands:[{type,args}] } → { outbox, hash, tick }
- *       步骤：state.inbox = inbox → 逐条 command → await tickAsync(dt) → 取走 state.outbox
+ *   { op:'step', dt, inbox, commands:[{type,args}] } → { outbox, hash, tick, epoch }
+ *       步骤：按当前 epoch 过滤 inbox 的 toEpoch 不匹配消息 → 逐条 command → await tickAsync(dt) → 取走 state.outbox
  *   { op:'snapshot' }                              → KernelState
- *   { op:'exportEntity', eid }                     → { packet, seq }（handoff 第一步：逐模块 handoffOut 打包 + despawn；
+ *   { op:'exportEntity', eid }                     → { packet, seq, hash, epoch }（handoff 第一步：逐模块 handoffOut 打包 + despawn；
  *                                                    不自己发消息 —— packet 交回主线程，由主线程放进目标 shard 的 pending，下一 tick 收编）
- *   { op:'loadState', state }                      → { hash }（用快照重建 Kernel）
+ *   { op:'loadState', state }                      → { hash, epoch }（用快照重建 Kernel）
+ *   { op:'resetShard', seed?, state? }             → { hash, epoch }（epoch = old+1；给 state 则续跑，否则用原/新 seed 重开）
  */
 import { Kernel, type GameplayModule, type InMessage, type KernelState } from '../engine';
 import { loadWorkerModules } from './worker-modules';
@@ -39,9 +40,9 @@ export async function createShardCore(init: ShardInit): Promise<ShardCore> {
     config: init.modulesConfig ?? null,
   });
 
-  const build = (state?: KernelState): Kernel => {
+  const build = (state?: KernelState, seedOverride?: number): Kernel => {
     if (state) return Kernel.create({ state, modules });
-    const k = Kernel.create({ seed: init.seed, modules });
+    const k = Kernel.create({ seed: seedOverride ?? init.seed, modules });
     if (init.nextIdBase !== undefined) {
       k.state.idBase = init.nextIdBase;
       k.state.nextId = init.nextIdBase;
@@ -67,14 +68,16 @@ export async function createShardCore(init: ShardInit): Promise<ShardCore> {
           ...(init.extraInfo?.() ?? {}),
         };
       case 'step': {
-        k.state.inbox = (msg.inbox as InMessage[]) ?? [];
+        const epoch = k.state.epoch;
+        // 宿主侧第二道 epoch 围栏：目标世代不匹配的在途消息直接丢弃（防主从短暂失步）
+        k.state.inbox = ((msg.inbox as InMessage[]) ?? []).filter((m) => m.toEpoch === epoch);
         for (const c of (msg.commands as { type: string; args?: Record<string, unknown> }[]) ?? []) {
           k.command(c.type, c.args ?? {});
         }
         await k.tickAsync(msg.dt as number);
         const outbox = k.state.outbox;
         k.state.outbox = [];
-        return { outbox, hash: k.stateHash(), tick: k.state.tick };
+        return { outbox, hash: k.stateHash(), tick: k.state.tick, epoch: k.state.epoch };
       }
       case 'snapshot':
         return k.snapshot();
@@ -82,11 +85,22 @@ export async function createShardCore(init: ShardInit): Promise<ShardCore> {
         const packet = k.exportEntity(msg.eid as number);
         if (!packet) throw new Error(`shard 没有实体 ${String(msg.eid)}`);
         const seq = k.state.outSeq++;
-        return { packet, seq, hash: k.stateHash() };
+        return { packet, seq, hash: k.stateHash(), epoch: k.state.epoch };
       }
       case 'loadState': {
         kernel = build(msg.state as KernelState);
-        return { hash: kernel.stateHash() };
+        return { hash: kernel.stateHash(), epoch: kernel.state.epoch };
+      }
+      case 'resetShard': {
+        // 单 shard 重载：epoch +1，旧世代的在途消息作废；给 state 则续跑，不给则用原/新 seed 重开
+        const oldEpoch = k.state.epoch;
+        if (msg.state) {
+          kernel = Kernel.create({ state: { ...(msg.state as KernelState), epoch: oldEpoch + 1 }, modules });
+        } else {
+          kernel = build(undefined, msg.seed as number | undefined);
+          kernel.state.epoch = oldEpoch + 1;
+        }
+        return { hash: kernel.stateHash(), epoch: kernel.state.epoch };
       }
       default:
         throw new Error(`未知 op：${msg.op}`);

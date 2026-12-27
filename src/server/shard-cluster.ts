@@ -50,6 +50,10 @@ export abstract class ShardedCluster {
   /** 已应用命令日志（append-only） */
   private readonly commandLog: TickCommand[] = [];
   private readonly shardHashes: Record<string, string> = {};
+  /** 各 shard 当前状态世代（来自宿主 info/step/loadState/resetShard），用于给跨 shard 消息盖 epoch 章 */
+  private readonly shardEpochs: Record<string, number> = {};
+  /** 因目标 shard 世代不匹配（resetShard 后）被丢弃的过期在途消息条数 */
+  private _droppedStale = 0;
   private _tick = 0;
   /** 状态代际：tick / handoff / restore 都递增，用于让并发期间的 snapshot 作废 */
   private stateEpoch = 0;
@@ -73,12 +77,24 @@ export abstract class ShardedCluster {
     for (const id of this.shardIds) this.pending.set(id, []);
   }
 
-  /** 全部宿主 ready 后，拉一遍每个 shard 的 stateHash 填初始对账值 */
+  /** 全部宿主 ready 后，拉一遍每个 shard 的 stateHash / epoch 填初始对账值 */
   protected async initHashes(): Promise<void> {
     for (const id of this.shardIds) {
-      const info = await this.call<{ hash: string }>(id, 'info');
+      const info = await this.call<{ hash: string; epoch?: number }>(id, 'info');
       this.shardHashes[id] = info.hash;
+      if (typeof info.epoch === 'number') this.shardEpochs[id] = info.epoch;
     }
+  }
+
+  /** shard 当前状态世代（= 宿主 Kernel.state.epoch） */
+  epochOf(id: string): number {
+    this.caller(id);
+    return this.shardEpochs[id] ?? 0;
+  }
+
+  /** 被 epoch 围栏丢弃的过期在途消息条数（resetShard 清 pending 的 + tick 投递时世代不匹配的） */
+  get droppedStaleCount(): number {
+    return this._droppedStale;
   }
 
   private caller(id: string): ShardCaller {
@@ -142,19 +158,34 @@ export abstract class ShardedCluster {
         const from = String(args.from);
         const to = String(args.to);
         const eid = Number(args.eid);
-        const r = await this.call<{ packet: HandoffPacket; seq: number; hash?: string }>(from, 'exportEntity', { eid });
+        const r = await this.call<{ packet: HandoffPacket; seq: number; hash?: string; epoch?: number }>(from, 'exportEntity', { eid });
+        if (typeof r.epoch === 'number') this.shardEpochs[from] = r.epoch;
         const target = this.pending.get(to)!;
-        target.push({ from, fromEpoch: 0, toEpoch: 0, kind: HANDOFF_KIND, data: r.packet, seq: r.seq });
+        target.push({
+          from,
+          fromEpoch: this.shardEpochs[from] ?? 0,
+          toEpoch: this.shardEpochs[to] ?? 0,
+          kind: HANDOFF_KIND,
+          data: r.packet,
+          seq: r.seq,
+        });
         if (target.length > 1) target.sort(compareInbox);
         if (r.hash) this.shardHashes[from] = r.hash;
         this.commandLog.push(cmd);
       }
 
-      // 1) inbox：pending → 各 shard 的 step 消息（清空 pending）
+      // 1) inbox：pending → 各 shard 的 step 消息（清空 pending）；目标世代不匹配的旧消息丢弃并计数
       const inboxByShard = new Map<string, InMessage[]>();
       for (const id of this.shardIds) {
-        inboxByShard.set(id, this.pending.get(id)!);
+        const raw = this.pending.get(id)!;
         this.pending.set(id, []);
+        const epoch = this.shardEpochs[id] ?? 0;
+        const fresh: InMessage[] = [];
+        for (const m of raw) {
+          if (m.toEpoch !== epoch) this._droppedStale++;
+          else fresh.push(m);
+        }
+        inboxByShard.set(id, fresh);
       }
 
       // 2) 本 tick 命令按 seq 全序应用 → 组每个 shard 的命令清单
@@ -177,7 +208,7 @@ export abstract class ShardedCluster {
 
       // 3) 各 shard 并行推进（真多核 / 真多进程落点）；用 allSettled 等全部在途请求落地，
       //    任一 shard 失败则隔离整个集群（避免部分 shard 已前进、全局 tick 没前进的撕裂状态）
-      type StepReply = { outbox: OutMessage[]; hash: string; tick: number };
+      type StepReply = { outbox: OutMessage[]; hash: string; tick: number; epoch?: number };
       const settled = await Promise.allSettled(
         this.shardIds.map((id) =>
           this.call<StepReply>(id, 'step', {
@@ -197,10 +228,23 @@ export abstract class ShardedCluster {
       this.shardIds.forEach((id, i) => {
         const reply = stepReplies[i];
         this.shardHashes[id] = reply.hash;
+        if (typeof reply.epoch === 'number') this.shardEpochs[id] = reply.epoch;
+      });
+      // 收完所有 shard 的新 epoch 后再统一盖目标章（避免对端本 tick 也刚 reset/递增时盖旧值）
+      this.shardIds.forEach((id, i) => {
+        const reply = stepReplies[i];
+        const fromEpoch = this.shardEpochs[id] ?? 0;
         for (const m of reply.outbox) {
           const target = this.pending.get(m.to);
           if (!target) throw new Error(`shard ${id} 发给未知 shard：${m.to}`);
-          target.push({ from: id, fromEpoch: 0, toEpoch: 0, kind: m.kind, data: m.data, seq: m.seq });
+          target.push({
+            from: id,
+            fromEpoch,
+            toEpoch: this.shardEpochs[m.to] ?? 0,
+            kind: m.kind,
+            data: m.data,
+            seq: m.seq,
+          });
         }
       });
       for (const id of this.shardIds) {
@@ -228,9 +272,20 @@ export abstract class ShardedCluster {
     this.caller(from);
     this.caller(to);
     if (from === to) throw new Error(`handoff 源与目标相同：${from}`);
-    const r = await this.call<{ packet: HandoffPacket; seq: number; hash?: string }>(from, 'exportEntity', { eid });
+    // 与 tick() 对齐：首个 await 前先递增状态代际，避免并发 snapshot() 在 exportEntity 已摘除实体、
+    // pending 尚未写入的窗口内拍到撕裂状态
+    this.stateEpoch++;
+    const r = await this.call<{ packet: HandoffPacket; seq: number; hash?: string; epoch?: number }>(from, 'exportEntity', { eid });
+    if (typeof r.epoch === 'number') this.shardEpochs[from] = r.epoch;
     const target = this.pending.get(to)!;
-    target.push({ from, fromEpoch: 0, toEpoch: 0, kind: HANDOFF_KIND, data: r.packet, seq: r.seq });
+    target.push({
+      from,
+      fromEpoch: this.shardEpochs[from] ?? 0,
+      toEpoch: this.shardEpochs[to] ?? 0,
+      kind: HANDOFF_KIND,
+      data: r.packet,
+      seq: r.seq,
+    });
     if (target.length > 1) target.sort(compareInbox);
     if (r.hash) this.shardHashes[from] = r.hash;
     this.commandLog.push({
@@ -254,13 +309,17 @@ export abstract class ShardedCluster {
       if (!snap.shards[id]) throw new Error(`快照缺少 shard ${id} 的状态`);
     }
     const hashes: Record<string, string> = {};
+    const epochs: Record<string, number> = {};
+    // 与 tick() 对齐：一旦开始向 shard 下发 loadState 就递增 stateEpoch，使并发 snapshot() 立即作废
+    this.stateEpoch++;
     // 一旦开始向 shard 下发 loadState，任何半途失败都可能让部分 shard 已切到快照态、部分停在旧态：
     // 必须置 _fault 隔离，等待再次用完整快照恢复（或上层 Sequencer.restore 重试/上报）
     try {
       for (const id of this.shardIds) {
         const state = snap.shards[id];
-        const r = await this.call<{ hash: string }>(id, 'loadState', { state: clone(state) });
+        const r = await this.call<{ hash: string; epoch?: number }>(id, 'loadState', { state: clone(state) });
         hashes[id] = r.hash;
+        if (typeof r.epoch === 'number') epochs[id] = r.epoch;
       }
     } catch (err) {
       const e = err instanceof Error ? err : new Error(String(err));
@@ -269,6 +328,7 @@ export abstract class ShardedCluster {
     }
     for (const id of this.shardIds) {
       this.shardHashes[id] = hashes[id];
+      if (epochs[id] !== undefined) this.shardEpochs[id] = epochs[id];
       this.pending.set(id, clone(snap.pending[id] ?? []));
     }
     this.commandLog.length = 0;
@@ -281,6 +341,32 @@ export abstract class ShardedCluster {
     }
     this._fault = null;
     this.stateEpoch++;
+  }
+
+  /**
+   * 重置单个 shard（搬机器 / 崩溃重载 / 换世界）：远端宿主 epoch +1、旧世代在途消息全部作废；
+   * 主进程同步更新指纹与 epoch，并清空该 shard 的 pending（计入 droppedStaleCount）。
+   * 失败（RPC 错误/超时）置集群隔离，等待 restore(snapshot) 恢复。
+   */
+  async resetShard(id: string, opts: { seed?: number; state?: KernelState } = {}): Promise<void> {
+    this.assertHealthy();
+    this.caller(id);
+    this.stateEpoch++;
+    try {
+      const r = await this.call<{ hash: string; epoch?: number }>(id, 'resetShard', {
+        ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
+        ...(opts.state !== undefined ? { state: clone(opts.state) } : {}),
+      });
+      this.shardHashes[id] = r.hash;
+      if (typeof r.epoch === 'number') this.shardEpochs[id] = r.epoch;
+      this._droppedStale += this.pending.get(id)!.length;
+      this.pending.set(id, []);
+      this.stateEpoch++;
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      this._fault = e;
+      throw e;
+    }
   }
 
   hashes(): ClusterHashes {
@@ -312,7 +398,9 @@ export abstract class ShardedCluster {
     this.assertHealthy();
     // 若期间有并发 tick / handoff / restore 成功（stateEpoch 变化），各 shard 的快照可能不是同一时刻，快照作废
     if (this._tick !== startTick || this.stateEpoch !== startEpoch) {
-      throw new Error(`快照期间集群状态已变化（tick ${startTick} → ${this._tick}），快照作废`);
+      throw new Error(
+        `快照期间集群状态已变化（tick ${startTick} → ${this._tick}，epoch ${startEpoch} → ${this.stateEpoch}），快照作废`,
+      );
     }
     return { seed: this.seed, tick: this._tick, shards, pending, commandLog: clone(this.commandLog) };
   }
