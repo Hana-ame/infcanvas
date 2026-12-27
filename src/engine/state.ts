@@ -24,10 +24,30 @@ export interface LogEvent {
   text: string;
 }
 
+/** 跨 shard 消息（inbox 条目）：from = 源 shard id；seq = 源 shard 的发送序号（Cluster 按 (from, seq) 排序投递） */
+export interface InMessage {
+  from: string;
+  kind: string;
+  data: unknown;
+  seq: number;
+}
+
+/** 跨 shard 消息（outbox 条目）：to = 目标 shard id；seq = 本 shard 的发送序号（state.outSeq 递增） */
+export interface OutMessage {
+  to: string;
+  kind: string;
+  data: unknown;
+  seq: number;
+}
+
 export interface KernelState {
+  /** 世界种子（只读输入）：k.rand 的无状态随机以它为盐，随档 */
+  seed: number;
+  /** 已完成的 tick 数（整数；Kernel.tick 里 +1，先于系统执行）。k.rand 用时取它做域分隔 */
+  tick: number;
   /** 模拟时钟（秒）：只由 Kernel.tick 推进（先推进时间，再跑系统） */
   time: number;
-  /** mulberry32 的 32 位内部状态：引擎唯一随机源，随档（取代旧「rngImpl 闭包 + getState/setState」） */
+  /** mulberry32 的 32 位内部状态：单 shard 串行时的随机源，随档（并行代码请用 k.rand，见 kernel.ts） */
   rng: number;
   /** 下一个实体 id（单调递增，删除后不复用 → id 也是确定性的） */
   nextId: number;
@@ -37,16 +57,27 @@ export interface KernelState {
   log: LogEvent[];
   /** 各玩法模块的持久状态岛：键 = 模块自命名空间；值必须可 JSON 序列化 */
   slices: Record<string, unknown>;
+  /** 待本 tick 开头消费的跨 shard 消息（Cluster 灌入，已按 (from, seq) 排好序；Kernel.tick 里清空） */
+  inbox: InMessage[];
+  /** 本 tick 发出的跨 shard 消息（Cluster 取走路由到目标 shard 的 pending，dueTick = 下一 tick） */
+  outbox: OutMessage[];
+  /** 本 shard 的发送序号游标（每条 send 取一个 seq，随档） */
+  outSeq: number;
 }
 
-/** 新世界的初始状态（seed 即 rng 初态） */
+/** 新世界的初始状态（seed 同时是 rng 初态与 rand 的盐） */
 export function createKernelState(seed = 1): KernelState {
   return {
+    seed: seed >>> 0,
+    tick: 0,
     time: 0,
     rng: seed >>> 0,
     nextId: 1,
     entities: [],
     log: [],
     slices: {},
+    inbox: [],
+    outbox: [],
+    outSeq: 0,
   };
 }
