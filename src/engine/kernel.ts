@@ -8,8 +8,14 @@
  *  3. systems    —— 所有逻辑的唯一执行面：注册为系统，按 after 依赖拓扑排序后每 tick 顺序执行
  *  4. commands   —— 玩家 / 系统输入的唯一入口：command(type, args) → 注册的 handler
  *  5. rng        —— 随机：k.rand(domain, ...keys) 无状态计数器式（并行安全）＋ k.rng() 单流 mulberry32（兼容串行）
- * 外加：模块装配（GameplayModule.requires 拓扑）、模块间共享 API（provide / api）、日志 log、
+ * 外加：模块装配（GameplayModule.requires 拓扑）、模块间共享 API（provide / api / tryApi）、日志 log、
  *      跨 shard 消息（send / onMessage，见 cluster.ts）。
+ * 插件协作原语（让「玩法是插件、能叠、每个玩法只建在引擎上」—— 玩法之间不互相 import、不硬 requires）：
+ *  - onSpawn(kind, fn)：实体生成钩子（与 onDespawn 对称）。别的插件想给某种实体补默认字段，挂这里，不用认识生成它的插件。
+ *  - extend(point, item) / extensions(point)：命名扩展点（投稿桶）。提供能力的插件读桶，贡献的插件往桶里放；
+ *    先挂后挂都生效（读的时候现取），不需要谁 require 谁。
+ *  - onSignal(name, fn) / signal(name, ...args)：命名信号（跨插件动作调用，同步、按注册序执行、返回各自返回值）。
+ *  - tryApi(id)：可选 API 查找（不抛错）；插件没挂时消费方自行降级。
  *
  * 「统一」的三条硬纪律（对照旧引擎的三处分裂）：
  *  - tick 里严禁硬编码任何玩法。旧 Sim.step 在系统循环外硬编码 tickPawnBookkeeping +
@@ -117,6 +123,9 @@ export class Kernel {
   private readonly commands = new Map<string, CommandHandler>();
   private readonly messageHandlers = new Map<string, MessageHandler>();
   private readonly despawnHooks: ((e: Entity) => void)[] = [];
+  private readonly spawnHooks = new Map<string, ((e: Entity, k: Kernel) => void)[]>();
+  private readonly extensionBuckets = new Map<string, unknown[]>();
+  private readonly signalHandlers = new Map<string, ((...args: unknown[]) => unknown)[]>();
   private readonly apis = new Map<string, unknown>();
   private readonly mounted: string[] = [];
   private readonly modulesById = new Map<string, GameplayModule>();
@@ -179,6 +188,41 @@ export class Kernel {
     return this.apis.get(id) as T;
   }
 
+  /** 可选 API 查找：插件没挂时返回 undefined（插件可叠可缺，消费方自行降级，不抛错） */
+  tryApi<T>(id: string): T | undefined {
+    return this.apis.get(id) as T | undefined;
+  }
+
+  /** 往命名扩展点投稿（数据/回调均可）；提供能力的插件用 extensions() 现取，先挂后挂都生效 */
+  extend<T>(point: string, item: T): void {
+    let bucket = this.extensionBuckets.get(point);
+    if (!bucket) {
+      bucket = [];
+      this.extensionBuckets.set(point, bucket);
+    }
+    bucket.push(item);
+  }
+
+  /** 取某个扩展点收到的全部投稿（按投稿序；返回只读视图，别改） */
+  extensions<T>(point: string): readonly T[] {
+    const bucket = this.extensionBuckets.get(point);
+    return (bucket ?? []) as readonly T[];
+  }
+
+  /** 注册命名信号处理器（同一信号可有多个订阅者，按注册序执行） */
+  onSignal(name: string, fn: (...args: unknown[]) => unknown): void {
+    const list = this.signalHandlers.get(name);
+    if (list) list.push(fn);
+    else this.signalHandlers.set(name, [fn]);
+  }
+
+  /** 发命名信号：同步依次调用处理器，返回各处理器返回值（没有订阅者 → 空数组，不抛错） */
+  signal<T = unknown>(name: string, ...args: unknown[]): T[] {
+    const list = this.signalHandlers.get(name);
+    if (!list) return [];
+    return list.map((fn) => fn(...args) as T);
+  }
+
   // ================= 实体 =================
 
   /**
@@ -194,7 +238,19 @@ export class Kernel {
     const entity: Entity = { ...fields, id, kind };
     this.state.entities.push(entity);
     this.byId.set(entity.id, entity);
+    const hooks = this.spawnHooks.get(kind);
+    if (hooks) for (const h of hooks) h(entity, this);
     return entity;
+  }
+
+  /**
+   * 注册实体生成钩子（只对 k.spawn 新生成的实体触发；adopt/handoff 迁入不触发——迁入实体已带着字段）。
+   * 引擎级生命周期原语：插件按 kind 挂默认字段，不需要 import 生成该实体的插件。
+   */
+  onSpawn(kind: string, fn: (e: Entity, k: Kernel) => void): void {
+    const list = this.spawnHooks.get(kind);
+    if (list) list.push(fn);
+    else this.spawnHooks.set(kind, [fn]);
   }
 
   despawn(id: number): boolean {

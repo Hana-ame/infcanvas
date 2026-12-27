@@ -19,16 +19,11 @@
  *  5. 选项 initialFeatures：开局撒点（用 slice 的 seeded 标记只做一次 —— 快照续跑 / 副本重建不重复撒）
  */
 import type { Entity, GameplayModule, Kernel, SystemDef } from '../../engine';
-import { getPawn } from '../pawn';
+import { WORLD_API_ID, posOf, type FeatureType, type Pos } from '../contracts';
 
-export const WORLD_MODULE_ID = 'world';
-
-export type FeatureType = 'berry' | 'tree';
-
-export interface Pos {
-  x: number;
-  y: number;
-}
+export { posOf };
+export type { FeatureType, Pos };
+export const WORLD_MODULE_ID = WORLD_API_ID;
 
 export interface FeatureInit {
   type: FeatureType;
@@ -78,11 +73,6 @@ export function getWorld(k: Kernel): WorldApi {
   return k.api<WorldApi>(WORLD_MODULE_ID);
 }
 
-export function posOf(actor: Entity): Pos {
-  const p = actor.pos as Pos | undefined;
-  return p && typeof p.x === 'number' && typeof p.y === 'number' ? p : { x: 0, y: 0 };
-}
-
 export function createWorldModule(opts: WorldOptions = {}): GameplayModule {
   const defaultRegrowSec = opts.regrowSec ?? 90;
   const defaultAmount: Record<FeatureType, number> = {
@@ -93,14 +83,12 @@ export function createWorldModule(opts: WorldOptions = {}): GameplayModule {
 
   return {
     id: WORLD_MODULE_ID,
-    requires: ['pawn'],
 
     setup(k: Kernel) {
-      const pawn = getPawn(k);
       const state = k.slice<WorldState>(WORLD_MODULE_ID, () => ({ seeded: false }));
 
-      // 新棋子默认站在原点；spawnPawn 显式传了 pos 就不动它
-      pawn.addSpawnHook((actor) => {
+      // 新棋子默认站在原点（引擎级生成钩子：不依赖 pawn 模块，也不 import 它）；spawnPawn 显式传了 pos 就不动它
+      k.onSpawn('pawn', (actor) => {
         if (!actor.pos) actor.pos = { x: 0, y: 0 };
       });
 

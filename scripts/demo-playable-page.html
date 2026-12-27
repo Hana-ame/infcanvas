@@ -232,6 +232,9 @@ var V4 = (() => {
     commands = /* @__PURE__ */ new Map();
     messageHandlers = /* @__PURE__ */ new Map();
     despawnHooks = [];
+    spawnHooks = /* @__PURE__ */ new Map();
+    extensionBuckets = /* @__PURE__ */ new Map();
+    signalHandlers = /* @__PURE__ */ new Map();
     apis = /* @__PURE__ */ new Map();
     mounted = [];
     modulesById = /* @__PURE__ */ new Map();
@@ -283,6 +286,36 @@ var V4 = (() => {
       if (!this.apis.has(id)) throw new Error(`api \u672A\u63D0\u4F9B\uFF1A${id}\uFF08\u6A21\u5757\u4F9D\u8D56\u662F\u5426\u5199\u8FDB\u4E86 requires\uFF1F\uFF09`);
       return this.apis.get(id);
     }
+    /** 可选 API 查找：插件没挂时返回 undefined（插件可叠可缺，消费方自行降级，不抛错） */
+    tryApi(id) {
+      return this.apis.get(id);
+    }
+    /** 往命名扩展点投稿（数据/回调均可）；提供能力的插件用 extensions() 现取，先挂后挂都生效 */
+    extend(point, item) {
+      let bucket = this.extensionBuckets.get(point);
+      if (!bucket) {
+        bucket = [];
+        this.extensionBuckets.set(point, bucket);
+      }
+      bucket.push(item);
+    }
+    /** 取某个扩展点收到的全部投稿（按投稿序；返回只读视图，别改） */
+    extensions(point) {
+      const bucket = this.extensionBuckets.get(point);
+      return bucket ?? [];
+    }
+    /** 注册命名信号处理器（同一信号可有多个订阅者，按注册序执行） */
+    onSignal(name, fn) {
+      const list = this.signalHandlers.get(name);
+      if (list) list.push(fn);
+      else this.signalHandlers.set(name, [fn]);
+    }
+    /** 发命名信号：同步依次调用处理器，返回各处理器返回值（没有订阅者 → 空数组，不抛错） */
+    signal(name, ...args) {
+      const list = this.signalHandlers.get(name);
+      if (!list) return [];
+      return list.map((fn) => fn(...args));
+    }
     // ================= 实体 =================
     /**
      * 生成实体：id 由引擎在本 shard 的 id 段 [idBase, idBase+ID_STRIDE) 内分配（跳过已被 adopt 占用的号；
@@ -297,7 +330,18 @@ var V4 = (() => {
       const entity = { ...fields, id, kind };
       this.state.entities.push(entity);
       this.byId.set(entity.id, entity);
+      const hooks = this.spawnHooks.get(kind);
+      if (hooks) for (const h of hooks) h(entity, this);
       return entity;
+    }
+    /**
+     * 注册实体生成钩子（只对 k.spawn 新生成的实体触发；adopt/handoff 迁入不触发——迁入实体已带着字段）。
+     * 引擎级生命周期原语：插件按 kind 挂默认字段，不需要 import 生成该实体的插件。
+     */
+    onSpawn(kind, fn) {
+      const list = this.spawnHooks.get(kind);
+      if (list) list.push(fn);
+      else this.spawnHooks.set(kind, [fn]);
     }
     despawn(id) {
       const entity = this.byId.get(id);
@@ -754,6 +798,31 @@ var V4 = (() => {
       }
       return c;
     }
+    /**
+     * 原地从快照恢复（Sequencer.restore 用）：重建各 shard Kernel，恢复 pending / commandLog / tick / handoff 序号，
+     * 清空待跑命令队列。失败（seed 不匹配 / 缺 shard 状态）不修改任何现有状态。
+     */
+    restore(snap) {
+      if (snap.seed >>> 0 !== this.seed) throw new Error(`\u5FEB\u7167 seed \u4E0D\u5339\u914D\uFF1A${snap.seed} \u2260 ${this.seed}`);
+      const nextKernels = /* @__PURE__ */ new Map();
+      for (const id of this.shardIds) {
+        const state = snap.shards[id];
+        if (!state) throw new Error(`\u5FEB\u7167\u7F3A\u5C11 shard ${id} \u7684\u72B6\u6001`);
+        nextKernels.set(id, Kernel.create({ state: clone(state), modules: this.specs.get(id).modules }));
+      }
+      for (const id of this.shardIds) {
+        this.kernels.set(id, nextKernels.get(id));
+        this.pending.set(id, clone(snap.pending[id] ?? []));
+      }
+      this.commandLog.length = 0;
+      this.commandLog.push(...clone(snap.commandLog));
+      this.queue.length = 0;
+      this._tick = snap.tick;
+      this.nextHandoffSeq = HANDOFF_SEQ_BASE;
+      for (const cmd of this.commandLog) {
+        if (cmd.type === HANDOFF_COMMAND) this.nextHandoffSeq = Math.max(this.nextHandoffSeq, cmd.seq + 1);
+      }
+    }
     /** 当前公共 tick（下一次 Cluster.tick 处理的就是这个 tick 的命令） */
     get currentTick() {
       return this._tick;
@@ -946,6 +1015,47 @@ var V4 = (() => {
     }
   };
 
+  // src/gameplays/contracts.ts
+  var CARD_POINT = {
+    cards: "card-draw.cards",
+    weightHooks: "card-draw.weightHooks",
+    beforeCommit: "card-draw.beforeCommit",
+    onEnd: "card-draw.onEnd",
+    drawGates: "card-draw.drawGates"
+  };
+  var SIGNAL = {
+    /** 结束 actor 当前卡（card-draw 订阅；等价旧 finishCard） */
+    cardFinish: "card-draw.finish",
+    /** 一只棋子已通过 pawn.spawnPawn 生成（card-draw 订阅并 enroll 进抽卡） */
+    pawnSpawned: "pawn.spawned"
+  };
+  function finishCard(k, actorId) {
+    k.signal(SIGNAL.cardFinish, actorId);
+  }
+  var STOCK_FOOD = "food";
+  var STOCK_WOOD = "wood";
+  var STOCKPILE_API_ID = "stockpile";
+  function stockOf(k) {
+    return k.tryApi(STOCKPILE_API_ID);
+  }
+  function stockCount(k, key) {
+    return stockOf(k)?.count(key) ?? 0;
+  }
+  function stockAdd(k, key, n) {
+    stockOf(k)?.add(key, n);
+  }
+  function stockTake(k, key, n) {
+    return stockOf(k)?.take(key, n) ?? false;
+  }
+  function posOf(actor) {
+    const p = actor.pos;
+    return p && typeof p.x === "number" && typeof p.y === "number" ? p : { x: 0, y: 0 };
+  }
+  var WORLD_API_ID = "world";
+  function worldOf(k) {
+    return k.tryApi(WORLD_API_ID);
+  }
+
   // src/gameplays/card-draw/index.ts
   var CARD_DRAW_MODULE_ID = "card-draw";
   function getCardDraw(k) {
@@ -976,6 +1086,12 @@ var V4 = (() => {
           cards.push(card);
         }
         register(STUN);
+        const extCards = () => k.extensions(CARD_POINT.cards);
+        const allCards = () => {
+          const ext = extCards();
+          return ext.length === 0 ? cards : [...cards, ...ext];
+        };
+        const findCard = (id) => cardMap.get(id) ?? extCards().find((c) => c.id === id);
         function effectiveMastery(a, cardId, time) {
           const e = a.mastery[cardId];
           if (!e) return 0;
@@ -988,6 +1104,7 @@ var V4 = (() => {
         function weightOf(actor, a, card) {
           let w = card.weight;
           for (const hook of weightHooks) w *= hook(actor, card, k);
+          for (const hook of k.extensions(CARD_POINT.weightHooks)) w *= hook(actor, card, k);
           w *= 0.5 + effectiveMastery(a, card.id, k.state.time) / 100;
           return Number.isFinite(w) ? Math.max(0, w) : 0;
         }
@@ -995,7 +1112,7 @@ var V4 = (() => {
           const cands = [];
           const ws = [];
           let total = 0;
-          for (const c of cards) {
+          for (const c of allCards()) {
             if (c.condition && !c.condition(actor, k)) continue;
             const w = weightOf(actor, a, c);
             if (!(w > 0)) continue;
@@ -1019,14 +1136,27 @@ var V4 = (() => {
         }
         function endCurrent(actor, a, reason) {
           if (a.cardId === null) return;
-          const c = cardMap.get(a.cardId);
+          const c = findCard(a.cardId);
           a.cardId = null;
-          if (c) for (const h of endHooks) h(actor, c, reason, k);
+          if (c) {
+            for (const h of endHooks) h(actor, c, reason, k);
+            for (const h of k.extensions(CARD_POINT.onEnd)) h(actor, c, reason, k);
+          }
         }
         function gateCommit(actor, card) {
+          const vetoed = () => {
+            for (const eh of endHooks) eh(actor, card, "vetoed", k);
+            for (const eh of k.extensions(CARD_POINT.onEnd)) eh(actor, card, "vetoed", k);
+          };
           for (const h of beforeCommitHooks) {
             if (!h(actor, card, k)) {
-              for (const eh of endHooks) eh(actor, card, "vetoed", k);
+              vetoed();
+              return false;
+            }
+          }
+          for (const h of k.extensions(CARD_POINT.beforeCommit)) {
+            if (!h(actor, card, k)) {
+              vetoed();
               return false;
             }
           }
@@ -1048,7 +1178,7 @@ var V4 = (() => {
               if (!a) continue;
               const actor = kk.entity(id);
               if (!actor) continue;
-              const gateOpen = drawGates.every((g) => g(actor, kk));
+              const gateOpen = drawGates.every((g) => g(actor, kk)) && k.extensions(CARD_POINT.drawGates).every((g) => g(actor, kk));
               if (now >= a.busyUntil && gateOpen) {
                 if (a.cardId !== null) endCurrent(actor, a, "expired");
                 let picked = drawFor(actor, a);
@@ -1056,7 +1186,7 @@ var V4 = (() => {
                 commit(a, picked ?? STUN);
               }
               if (a.cardId !== null) {
-                const cur = cardMap.get(a.cardId);
+                const cur = findCard(a.cardId);
                 if (!cur) {
                   a.cardId = null;
                   a.busyUntil = now;
@@ -1069,8 +1199,8 @@ var V4 = (() => {
         };
         const api = {
           register,
-          card: (id) => cardMap.get(id),
-          cards: () => cards,
+          card: (id) => findCard(id),
+          cards: () => allCards(),
           addWeightHook: (fn) => {
             weightHooks.push(fn);
           },
@@ -1108,14 +1238,14 @@ var V4 = (() => {
           cardWeight: (actorId, cardId) => {
             const actor = k.entity(actorId);
             const a = state.actors[actorId];
-            const card = cardMap.get(cardId);
+            const card = findCard(cardId);
             if (!actor || !a || !card) return 0;
             return weightOf(actor, a, card);
           },
           forceCard(actorId, cardId) {
             const actor = k.entity(actorId);
             const a = state.actors[actorId];
-            const card = cardMap.get(cardId);
+            const card = findCard(cardId);
             if (!actor || !a || !card) return false;
             if (a.cardId !== null) endCurrent(actor, a, "replaced");
             if (!gateCommit(actor, card)) {
@@ -1142,6 +1272,11 @@ var V4 = (() => {
         };
         k.addSystem(behavior);
         k.provide(CARD_DRAW_MODULE_ID, api);
+        k.onSignal(SIGNAL.cardFinish, (actorId) => api.finish(Number(actorId)));
+        k.onSignal(SIGNAL.pawnSpawned, (actor) => {
+          const e = actor;
+          if (e && typeof e.id === "number") api.enroll(e.id);
+        });
       },
       /** 实体迁出（handoff 第一步）：把该 actor 的抽卡状态打包，并从源 shard 的队列/actor 表摘除；没 enroll 过则无状态可带 */
       handoffOut(k, eid) {
@@ -1176,13 +1311,12 @@ var V4 = (() => {
     const defaultName = opts.defaultName ?? "\u9F20";
     return {
       id: PAWN_MODULE_ID,
-      requires: ["card-draw"],
+      // 插件独立：不 requires 任何别的玩法（抽卡插件挂了会订阅 SIGNAL.pawnSpawned 自动 enroll；没挂也能生成棋子）
       setup(k) {
-        const cd = getCardDraw(k);
         const spawnHooks = [];
         function spawnPawn(fields = {}) {
           const e = k.spawn("pawn", { ...initialFields, name: defaultName, ...fields });
-          cd.enroll(e.id);
+          k.signal(SIGNAL.pawnSpawned, e);
           for (const h of spawnHooks) h(e, k);
           return e;
         }
@@ -1203,9 +1337,7 @@ var V4 = (() => {
   }
 
   // src/gameplays/stockpile/index.ts
-  var STOCKPILE_MODULE_ID = "stockpile";
-  var STOCK_FOOD = "food";
-  var STOCK_WOOD = "wood";
+  var STOCKPILE_MODULE_ID = STOCKPILE_API_ID;
   function getStockpile(k) {
     return k.api(STOCKPILE_MODULE_ID);
   }
@@ -1245,14 +1377,10 @@ var V4 = (() => {
   }
 
   // src/gameplays/world/index.ts
-  var WORLD_MODULE_ID = "world";
+  var WORLD_MODULE_ID = WORLD_API_ID;
   var DEFAULT_AMOUNT = { berry: 4, tree: 5 };
   function getWorld(k) {
     return k.api(WORLD_MODULE_ID);
-  }
-  function posOf(actor) {
-    const p = actor.pos;
-    return p && typeof p.x === "number" && typeof p.y === "number" ? p : { x: 0, y: 0 };
   }
   function createWorldModule(opts = {}) {
     const defaultRegrowSec = opts.regrowSec ?? 90;
@@ -1263,11 +1391,9 @@ var V4 = (() => {
     const initialFeatures = opts.initialFeatures ?? [];
     return {
       id: WORLD_MODULE_ID,
-      requires: ["pawn"],
       setup(k) {
-        const pawn = getPawn(k);
         const state = k.slice(WORLD_MODULE_ID, () => ({ seeded: false }));
-        pawn.addSpawnHook((actor) => {
+        k.onSpawn("pawn", (actor) => {
           if (!actor.pos) actor.pos = { x: 0, y: 0 };
         });
         function addFeature(type, x, y, o = {}) {
@@ -1400,15 +1526,20 @@ var V4 = (() => {
     const initialNeeds = { ...DEFAULTS.initialNeeds, ...opts.initialNeeds ?? {} };
     return {
       id: NEEDS_MODULE_ID,
-      // pawn = 棋子生命周期基座；stockpile = 共享库存（食物在库存里，吃什么 / 采什么共用一本账）
-      requires: ["card-draw", "pawn", "stockpile"],
+      // 插件独立：requires 为空，不 import 别的玩法。
+      //  - 卡 / 权重钩子 → 引擎扩展点（CARD_POINT，抽卡插件现取）
+      //  - 吃/存粮 → 引擎可选端口（stockCount / stockTake / stockAdd；stockpile 没挂 = 没粮可吃）
+      //  - 新棋子默认四维 → 引擎 onSpawn('pawn') 钩子
       parallelTasks: { "needs.decay": needsDecayTask },
       setup(k) {
-        const cd = getCardDraw(k);
-        const pawn = getPawn(k);
-        const stock = getStockpile(k);
-        const stockFood = () => stock.count(STOCK_FOOD);
-        pawn.addSpawnHook((actor) => {
+        const stockFood = () => stockCount(k, STOCK_FOOD);
+        const registerCard = (card) => {
+          k.extend(CARD_POINT.cards, card);
+        };
+        const addWeightHook = (fn) => {
+          k.extend(CARD_POINT.weightHooks, fn);
+        };
+        k.onSpawn("pawn", (actor) => {
           const partial = actor.needs ?? {};
           actor.needs = { ...initialNeeds, ...partial };
         });
@@ -1425,33 +1556,33 @@ var V4 = (() => {
           }
         };
         k.addSystem(decaySys);
-        cd.addWeightHook((actor, card) => {
+        addWeightHook((actor, card) => {
           const n = actor.needs;
           if (!n) return 1;
           if (card.series === "eat") return n.food < 45 ? 4 : n.food < 55 ? 1.8 : 1;
           if (card.series === "gather") return n.food < 45 ? 2.5 : n.food < 55 ? 1.4 : 1;
           return 1;
         });
-        cd.addWeightHook((actor, card) => {
+        addWeightHook((actor, card) => {
           const n = actor.needs;
           if (!n || card.series !== "rest") return 1;
           return n.rest < 35 ? 5 : n.rest < 50 ? 2 : 1;
         });
-        cd.addWeightHook((actor, card) => {
+        addWeightHook((actor, card) => {
           const n = actor.needs;
           if (!n || n.mood >= 70) return 1;
           if (card.series === "social") return 2;
           if (card.series === "wander") return 1.5;
           return 1;
         });
-        cd.addWeightHook((actor, card) => {
+        addWeightHook((actor, card) => {
           const n = actor.needs;
           if (!n || n.san >= 40) return 1;
           if (card.series === "fight") return 0.5;
           if (card.series === "rest") return 1.5;
           return 1;
         });
-        cd.register({
+        registerCard({
           id: "wander",
           label: "\u95F2\u901B",
           series: "wander",
@@ -1463,7 +1594,7 @@ var V4 = (() => {
             n.mood = clamp100(n.mood + 0.5 * dt);
           }
         });
-        cd.register({
+        registerCard({
           id: "eat",
           label: "\u5403\u4E1C\u897F",
           series: "eat",
@@ -1476,16 +1607,16 @@ var V4 = (() => {
           action(actor) {
             const n = actor.needs;
             if (!n) return;
-            if (!stock.take(STOCK_FOOD, 1)) {
-              cd.finish(actor.id);
+            if (!stockTake(k, STOCK_FOOD, 1)) {
+              finishCard(k, actor.id);
               return;
             }
             n.food = clamp100(n.food + eatFoodGain);
             n.mood = clamp100(n.mood + eatMoodGain);
-            cd.finish(actor.id);
+            finishCard(k, actor.id);
           }
         });
-        cd.register({
+        registerCard({
           id: "sleep",
           label: "\u7761\u89C9",
           series: "rest",
@@ -1499,7 +1630,7 @@ var V4 = (() => {
             const n = actor.needs;
             if (!n) return;
             n.rest = clamp100(n.rest + sleepRestWild * dt);
-            if (n.rest >= 98) cd.finish(actor.id);
+            if (n.rest >= 98) finishCard(k, actor.id);
           }
         });
         const api = {
@@ -1514,7 +1645,7 @@ var V4 = (() => {
             return true;
           },
           addFood(n) {
-            stock.add(STOCK_FOOD, n);
+            stockAdd(k, STOCK_FOOD, n);
           },
           food: () => stockFood()
         };
@@ -1532,16 +1663,17 @@ var V4 = (() => {
     const moveSpeed = opts.moveSpeed ?? DEFAULTS2.moveSpeed;
     return {
       id: GATHERING_MODULE_ID,
-      requires: ["card-draw", "pawn", "world", "stockpile"],
       setup(k) {
-        const cd = getCardDraw(k);
-        const world = getWorld(k);
-        const stock = getStockpile(k);
         function work(actor, ftype, stockKey, dt) {
+          const world = worldOf(k);
+          if (!world) {
+            finishCard(k, actor.id);
+            return;
+          }
           const pos = posOf(actor);
           const f = world.nearestFeature(ftype, pos.x, pos.y, magnetRadius);
           if (!f) {
-            cd.finish(actor.id);
+            finishCard(k, actor.id);
             return;
           }
           const fx = Number(f.x);
@@ -1553,31 +1685,38 @@ var V4 = (() => {
           }
           const left = world.takeOne(f.id);
           if (left < 0) {
-            cd.finish(actor.id);
+            finishCard(k, actor.id);
             return;
           }
-          stock.add(stockKey, 1);
-          if (left === 0) cd.finish(actor.id);
+          stockAdd(k, stockKey, 1);
+          if (left === 0) finishCard(k, actor.id);
         }
-        cd.register({
+        const contributeCard = (card) => {
+          k.extend(CARD_POINT.cards, card);
+        };
+        contributeCard({
           id: "gather_berry",
           label: "\u91C7\u91CE\u679C",
           series: "gather",
           weight: 10,
           duration: 8,
           condition: (actor) => {
+            const world = worldOf(k);
+            if (!world) return false;
             const pos = posOf(actor);
             return world.nearestFeature("berry", pos.x, pos.y, magnetRadius) !== null;
           },
           action: (actor, _kk, dt) => work(actor, "berry", STOCK_FOOD, dt)
         });
-        cd.register({
+        contributeCard({
           id: "chop_tree",
           label: "\u780D\u6811",
           series: "wood",
           weight: 9,
           duration: 6,
           condition: (actor) => {
+            const world = worldOf(k);
+            if (!world) return false;
             const pos = posOf(actor);
             return world.nearestFeature("tree", pos.x, pos.y, magnetRadius) !== null;
           },

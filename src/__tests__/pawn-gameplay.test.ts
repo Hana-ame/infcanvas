@@ -63,11 +63,13 @@ describe('gameplays/pawn —— 棋子生命周期基座', () => {
     expect(pawn.despawnPawn(e.id)).toBe(false);
   });
 
-  it('依赖声明：pawn requires card-draw；卡牌模块乱序挂也能装配成功', () => {
+  it('插件独立：pawn 不 requires 别的玩法；倒序挂 card-draw 也能自动 enroll（引擎信号）', () => {
     const mod = createPawnModule();
-    expect(mod.requires).toContain('card-draw');
+    expect(mod.requires ?? []).toEqual([]);
     const k = Kernel.create({ seed: 1, modules: [mod, createCardDrawModule()] }); // 故意倒序给
     expect(k.moduleIds()).toContain('pawn');
     expect(getPawn(k).pawns()).toEqual([]);
+    const e = getPawn(k).spawnPawn();
+    expect(getCardDraw(k).actor(e.id)).toBeDefined(); // card-draw 订阅 SIGNAL.pawnSpawned → enroll
   });
 });

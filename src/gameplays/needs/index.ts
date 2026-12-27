@@ -16,17 +16,27 @@
  * 契约映射（旧 → v4）：
  *  - 旧 `p.needs.{food,rest,mood,san}` → 实体字段 `needs: NeedsValues`（随实体走 → handoff 自动带走）
  *  - 旧 `ctx.stockpile.food` → 共享库存模块 `stockpile`（src/gameplays/stockpile；api.addFood / food 转发过去）
- *  - 旧 `registerHook('cardWeight', …)` → `getCardDraw(k).addWeightHook(…)`（4 条逐条照搬）
- *  - 旧 `registerCard(...)` → `getCardDraw(k).register(...)`
- *  - 旧 `ctx.finishCard(p)` → card-draw 新增的 `finish(actorId)`（结束当前卡，下一 tick 重抽）
+ * 插件解耦后（每个玩法只建在引擎上）：
+ *  - 旧 `registerHook('cardWeight', …)` → k.extend(CARD_POINT.weightHooks, fn)（4 条逐条照搬，抽卡插件现取）
+ *  - 旧 `registerCard(...)` → k.extend(CARD_POINT.cards, def)
+ *  - 旧 `ctx.finishCard(p)` → finishCard(k, actorId)（引擎信号，抽卡插件订阅 → finish，结束当前卡，下一 tick 重抽）
+ *  - 旧 `ctx.stockpile.food` → 契约库存端口 stockCount / stockTake / stockAdd（stockpile 插件挂了才生效）
+ *  - 新棋子默认四维 → k.onSpawn('pawn', …)（引擎级生成钩子，不依赖 pawn 模块）
  *  - 旧 spawnPawn（生成鼠 + enroll）→ 归 pawn 基座模块（src/gameplays/pawn）；本模块只 `addSpawnHook`
  *    给新棋子补默认需求四维，不再自己 spawn / enroll（避免以后 pawn/combat/genetics 抢同一条命令）
  *  - 旧 `tuning.needs.*` → NeedsOptions 的默认值（与旧 src/sim/tuning/defaults/core.ts 同数）
  */
 import type { EntityTaskFn, GameplayModule, Kernel, SystemDef } from '../../engine';
-import { getCardDraw } from '../card-draw';
-import { getPawn } from '../pawn';
-import { STOCK_FOOD, getStockpile } from '../stockpile';
+import {
+  CARD_POINT,
+  STOCK_FOOD,
+  finishCard,
+  stockAdd,
+  stockCount,
+  stockTake,
+  type CardDef,
+  type CardWeightHook,
+} from '../contracts';
 
 export const NEEDS_MODULE_ID = 'needs';
 
@@ -112,18 +122,25 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
 
   return {
     id: NEEDS_MODULE_ID,
-    // pawn = 棋子生命周期基座；stockpile = 共享库存（食物在库存里，吃什么 / 采什么共用一本账）
-    requires: ['card-draw', 'pawn', 'stockpile'],
+    // 插件独立：requires 为空，不 import 别的玩法。
+    //  - 卡 / 权重钩子 → 引擎扩展点（CARD_POINT，抽卡插件现取）
+    //  - 吃/存粮 → 引擎可选端口（stockCount / stockTake / stockAdd；stockpile 没挂 = 没粮可吃）
+    //  - 新棋子默认四维 → 引擎 onSpawn('pawn') 钩子
     parallelTasks: { 'needs.decay': needsDecayTask },
 
     setup(k: Kernel) {
-      const cd = getCardDraw(k);
-      const pawn = getPawn(k);
-      const stock = getStockpile(k);
-      const stockFood = (): number => stock.count(STOCK_FOOD);
+      const stockFood = (): number => stockCount(k, STOCK_FOOD);
+      /** 投稿一张卡到引擎扩展点（抽卡插件没挂 = 闲置，不抛错） */
+      const registerCard = (card: CardDef): void => {
+        k.extend(CARD_POINT.cards, card);
+      };
+      /** 投稿权重钩子到引擎扩展点 */
+      const addWeightHook = (fn: CardWeightHook): void => {
+        k.extend(CARD_POINT.weightHooks, fn);
+      };
 
       // 新棋子默认带一份需求四维；spawnPawn 传进来的 needs（部分字段）覆盖默认值（旧 spawnPawn 的语义）
-      pawn.addSpawnHook((actor) => {
+      k.onSpawn('pawn', (actor) => {
         const partial = (actor.needs ?? {}) as Partial<NeedsValues>;
         actor.needs = { ...initialNeeds, ...partial };
       });
@@ -145,26 +162,26 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
       k.addSystem(decaySys);
 
       // ---- 权重钩子：需求只是权重输入（旧 4 条 registerHook('cardWeight') 逐条照搬） ----
-      cd.addWeightHook((actor, card) => {
+      addWeightHook((actor, card) => {
         const n = actor.needs as NeedsValues | undefined;
         if (!n) return 1;
         if (card.series === 'eat') return n.food < 45 ? 4 : n.food < 55 ? 1.8 : 1;
         if (card.series === 'gather') return n.food < 45 ? 2.5 : n.food < 55 ? 1.4 : 1;
         return 1;
       });
-      cd.addWeightHook((actor, card) => {
+      addWeightHook((actor, card) => {
         const n = actor.needs as NeedsValues | undefined;
         if (!n || card.series !== 'rest') return 1;
         return n.rest < 35 ? 5 : n.rest < 50 ? 2 : 1;
       });
-      cd.addWeightHook((actor, card) => {
+      addWeightHook((actor, card) => {
         const n = actor.needs as NeedsValues | undefined;
         if (!n || n.mood >= 70) return 1;
         if (card.series === 'social') return 2; // 低落找同伴
         if (card.series === 'wander') return 1.5;
         return 1;
       });
-      cd.addWeightHook((actor, card) => {
+      addWeightHook((actor, card) => {
         const n = actor.needs as NeedsValues | undefined;
         if (!n || n.san >= 40) return 1;
         // 崩溃边缘：不想打架、只想缩起来
@@ -174,7 +191,7 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
       });
 
       // ---- 卡：闲逛（无活可干时的种子行为；v4 暂无棋盘，先只回一点心情） ----
-      cd.register({
+      registerCard({
         id: 'wander',
         label: '闲逛',
         series: 'wander',
@@ -188,7 +205,7 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
       });
 
       // ---- 卡：吃东西（即时卡：吃一口 → 扣库存 → 回饱食 / 心情 → finish，下一 tick 重抽） ----
-      cd.register({
+      registerCard({
         id: 'eat',
         label: '吃东西',
         series: 'eat',
@@ -201,18 +218,18 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
         action(actor) {
           const n = actor.needs as NeedsValues | undefined;
           if (!n) return;
-          if (!stock.take(STOCK_FOOD, 1)) {
-            cd.finish(actor.id);
+          if (!stockTake(k, STOCK_FOOD, 1)) {
+            finishCard(k, actor.id);
             return;
           }
           n.food = clamp100(n.food + eatFoodGain);
           n.mood = clamp100(n.mood + eatMoodGain);
-          cd.finish(actor.id);
+          finishCard(k, actor.id);
         },
       });
 
       // ---- 卡：睡觉（旧版「磁铁找火」需 world/building 模块；先原地睡，数值 = 旧 sleepRestWild） ----
-      cd.register({
+      registerCard({
         id: 'sleep',
         label: '睡觉',
         series: 'rest',
@@ -226,7 +243,7 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
           const n = actor.needs as NeedsValues | undefined;
           if (!n) return;
           n.rest = clamp100(n.rest + sleepRestWild * dt);
-          if (n.rest >= 98) cd.finish(actor.id); // 睡饱即醒
+          if (n.rest >= 98) finishCard(k, actor.id); // 睡饱即醒
         },
       });
 
@@ -245,7 +262,7 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
           return true;
         },
         addFood(n: number) {
-          stock.add(STOCK_FOOD, n);
+          stockAdd(k, STOCK_FOOD, n);
         },
         food: () => stockFood(),
       };

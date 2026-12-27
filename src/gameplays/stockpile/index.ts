@@ -13,26 +13,18 @@
  * 不做什么：库存怎么花（吃 / 造 / 烤）归各玩法；这里只记数。
  */
 import type { GameplayModule, Kernel } from '../../engine';
+import { STOCK_FOOD, STOCK_WOOD, STOCKPILE_API_ID, type StockpilePort } from '../contracts';
 
-export const STOCKPILE_MODULE_ID = 'stockpile';
-
-/** 常用库存键（旧 contracts.ts 的 K_STOCK_*） */
-export const STOCK_FOOD = 'food';
-export const STOCK_WOOD = 'wood';
+export { STOCK_FOOD, STOCK_WOOD };
+export const STOCKPILE_MODULE_ID = STOCKPILE_API_ID;
 
 export interface StockpileOptions {
   /** 初始库存（开局口粮等）：只在 slice 首次创建时生效（读档 / 快照续跑不会重复加） */
   initial?: Record<string, number>;
 }
 
-export interface StockpileApi {
-  /** 加 n 份（n 可负、可小数；非有限数忽略） */
-  add(key: string, n: number): void;
-  /** 现有份数（没有这个键 = 0） */
-  count(key: string): number;
-  /** 够 n 份才扣，返回是否扣成（不够 = false，库存不变） */
-  take(key: string, n: number): boolean;
-}
+/** 模块对外 API（结构就是 contracts.ts 的 StockpilePort；别的玩法只经引擎 tryApi 用端口，不 import 本文件） */
+export type StockpileApi = StockpilePort;
 
 interface StockpileState {
   counts: Record<string, number>;

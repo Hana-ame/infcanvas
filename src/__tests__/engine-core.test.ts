@@ -160,7 +160,7 @@ describe('engine/kernel —— 统一逻辑引擎', () => {
     expect(d.snapshot()).toEqual(a.snapshot());
   });
 
-  it('边界：engine 只 import 自己目录；抽卡玩法只 import 引擎（不摸旧 sim / mods / 别的玩法）', () => {
+  it('边界：engine 只 import 自己目录；抽卡玩法只 import 引擎/公共契约（不摸旧 sim / mods / 别的玩法）', () => {
     const engineDir = join(SRC, 'engine');
     for (const f of readdirSync(engineDir).filter((x) => x.endsWith('.ts'))) {
       const src = readFileSync(join(engineDir, f), 'utf8');
@@ -173,7 +173,7 @@ describe('engine/kernel —— 统一逻辑引擎', () => {
     const cdImports = [...cdSrc.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1]);
     expect(cdImports.length).toBeGreaterThan(0);
     for (const imp of cdImports) {
-      expect(imp === '../../engine' || imp.startsWith('./')).toBe(true);
+      expect(imp === '../../engine' || imp === '../contracts' || imp.startsWith('./')).toBe(true);
     }
   });
 });

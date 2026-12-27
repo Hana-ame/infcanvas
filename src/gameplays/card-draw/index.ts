@@ -28,21 +28,19 @@
  *    本模块只「抽、承诺、调 action、到期」。
  */
 import type { Entity, GameplayModule, Kernel, SystemDef } from '../../engine';
+import {
+  CARD_POINT,
+  SIGNAL,
+  type CardBeforeCommitHook,
+  type CardDef,
+  type CardDrawGate,
+  type CardEndHook,
+  type CardEndReason,
+  type CardWeightHook,
+} from '../contracts';
 
-export interface CardDef {
-  id: string;
-  label: string;
-  /** 系列词汇（旧 SER_* 约定：gather / build / eat / heal …）：权重钩子与特质乘数按它命中 */
-  series: string;
-  /** 基础权重（≥0）。最终权重 = base × ∏ weightHook × (0.5 + 有效熟练度/100) */
-  weight: number;
-  /** 承诺秒数；缺省用模块选项 defaultDurationSec（旧 tuning.pawn.defaultCardSec = 4） */
-  duration?: number;
-  /** 不满足 = 本轮不可抽（候选过滤）。可以读写棋盘（actor 的字段 + k 任意查询） */
-  condition?: (actor: Entity, k: Kernel) => boolean;
-  /** 卡期内每 tick 调一次（承诺的那一 tick 也会调）。action 自己声明路径/结算，重复执行安全 */
-  action?: (actor: Entity, k: Kernel, dt: number) => void;
-}
+// 卡定义与钩子类型归公共契约（contracts.ts），这里原样再导出，保证既有引用（测试 / 页面）不变
+export type { CardBeforeCommitHook, CardDef, CardDrawGate, CardEndHook, CardEndReason, CardWeightHook };
 
 /** 熟练度账本：v = 值（0..masteryCap），t = 上次触碰的 time（惰性衰减的锚点）。随 state 走 */
 export interface MasteryEntry {
@@ -58,21 +56,7 @@ export interface CardActorState {
   mastery: Record<string, MasteryEntry>;
 }
 
-/** 权重乘数钩子：返回 ≥0 的乘数。旧 registerHook('cardWeight', fn) 的新落点 */
-export type CardWeightHook = (actor: Entity, card: CardDef, k: Kernel) => number;
-
-/**
- * 承诺前闸：任一返回 false → 这张卡被否决，落回 `_stun`（与旧 heal 预留失败 → 兜底卡同语义）。
- * 可以带副作用（如预占草药）：按注册序依次调用；一旦被后面的钩子否决，本模块会对所有
- * onEnd 钩子发一次 reason='vetoed' 让已做的预留归还；自己返回 false 时不得留下副作用。
- */
-export type CardBeforeCommitHook = (actor: Entity, card: CardDef, k: Kernel) => boolean;
-
-export type CardEndReason = 'expired' | 'replaced' | 'unenroll' | 'vetoed' | 'finished';
-export type CardEndHook = (actor: Entity, card: CardDef, reason: CardEndReason, k: Kernel) => void;
-
-/** 抽卡闸：任一返回 false → 本 tick 不抽（也不结束旧卡）。用于「被玩家命令接管」之类 */
-export type CardDrawGate = (actor: Entity, k: Kernel) => boolean;
+export const CARD_DRAW_MODULE_ID = 'card-draw';
 
 export interface CardDrawOptions {
   /** 卡 duration 缺省时的承诺秒数（旧 tuning.pawn.defaultCardSec） */
@@ -111,8 +95,6 @@ export interface CardDrawApi {
   /** 只跑「候选 + 权重 + 轮盘」：不 commit、不调钩子、不写熟练度。无候选返回 null（同一 tick 同一角色结果是同一个） */
   draw(actorId: number): CardDef | null;
 }
-
-export const CARD_DRAW_MODULE_ID = 'card-draw';
 
 /** card-draw 的持久状态岛（k.slice('card-draw')）：全部可 JSON 序列化 */
 interface CardDrawState {
@@ -161,6 +143,15 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
       }
       register(STUN);
 
+      // ---- 插件扩展点：别的玩法模块只 import 引擎/契约，用 k.extend(CARD_POINT.xxx, …) 投稿 ----
+      // 现取（不缓存）：先挂后挂都生效，模块按任意顺序叠都能装配。
+      const extCards = (): readonly CardDef[] => k.extensions<CardDef>(CARD_POINT.cards);
+      const allCards = (): CardDef[] => {
+        const ext = extCards();
+        return ext.length === 0 ? cards : [...cards, ...ext];
+      };
+      const findCard = (id: string): CardDef | undefined => cardMap.get(id) ?? extCards().find((c) => c.id === id);
+
       // ---- 熟练度（惰性衰减：读时折算，O(1)） ----
       function effectiveMastery(a: CardActorState, cardId: string, time: number): number {
         const e = a.mastery[cardId];
@@ -177,6 +168,7 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
       function weightOf(actor: Entity, a: CardActorState, card: CardDef): number {
         let w = card.weight;
         for (const hook of weightHooks) w *= hook(actor, card, k);
+        for (const hook of k.extensions<CardWeightHook>(CARD_POINT.weightHooks)) w *= hook(actor, card, k);
         w *= 0.5 + effectiveMastery(a, card.id, k.state.time) / 100;
         return Number.isFinite(w) ? Math.max(0, w) : 0;
       }
@@ -187,7 +179,7 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
         const cands: CardDef[] = [];
         const ws: number[] = [];
         let total = 0;
-        for (const c of cards) {
+        for (const c of allCards()) {
           if (c.condition && !c.condition(actor, k)) continue;
           const w = weightOf(actor, a, c);
           if (!(w > 0)) continue;
@@ -216,16 +208,29 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
       /** 结束当前卡并通知 onEnd 钩子（先把 cardId 置空再回调：钩子里重入读到的是「无卡」） */
       function endCurrent(actor: Entity, a: CardActorState, reason: CardEndReason): void {
         if (a.cardId === null) return;
-        const c = cardMap.get(a.cardId);
+        const c = findCard(a.cardId);
         a.cardId = null;
-        if (c) for (const h of endHooks) h(actor, c, reason, k);
+        if (c) {
+          for (const h of endHooks) h(actor, c, reason, k);
+          for (const h of k.extensions<CardEndHook>(CARD_POINT.onEnd)) h(actor, c, reason, k);
+        }
       }
 
       /** 走一遍 beforeCommit 钩子；返回被否决的卡（null = 通过）。否决时对 onEnd 发 'vetoed' */
       function gateCommit(actor: Entity, card: CardDef): boolean {
+        const vetoed = (): void => {
+          for (const eh of endHooks) eh(actor, card, 'vetoed', k);
+          for (const eh of k.extensions<CardEndHook>(CARD_POINT.onEnd)) eh(actor, card, 'vetoed', k);
+        };
         for (const h of beforeCommitHooks) {
           if (!h(actor, card, k)) {
-            for (const eh of endHooks) eh(actor, card, 'vetoed', k);
+            vetoed();
+            return false;
+          }
+        }
+        for (const h of k.extensions<CardBeforeCommitHook>(CARD_POINT.beforeCommit)) {
+          if (!h(actor, card, k)) {
+            vetoed();
             return false;
           }
         }
@@ -252,7 +257,9 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
             if (!a) continue;
             const actor = kk.entity(id);
             if (!actor) continue; // 实体已消失：等它的 owner 调 unenroll
-            const gateOpen = drawGates.every((g) => g(actor, kk));
+            const gateOpen =
+              drawGates.every((g) => g(actor, kk)) &&
+              k.extensions<CardDrawGate>(CARD_POINT.drawGates).every((g) => g(actor, kk));
             if (now >= a.busyUntil && gateOpen) {
               if (a.cardId !== null) endCurrent(actor, a, 'expired');
               let picked = drawFor(actor, a);
@@ -260,7 +267,7 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
               commit(a, picked ?? STUN);
             }
             if (a.cardId !== null) {
-              const cur = cardMap.get(a.cardId);
+              const cur = findCard(a.cardId);
               if (!cur) {
                 // 卡被移除/缺失：安全落地，下一 tick 重抽
                 a.cardId = null;
@@ -276,8 +283,8 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
       // ---- API ----
       const api: CardDrawApi = {
         register,
-        card: (id) => cardMap.get(id),
-        cards: () => cards,
+        card: (id) => findCard(id),
+        cards: () => allCards(),
         addWeightHook: (fn) => {
           weightHooks.push(fn);
         },
@@ -315,14 +322,14 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
         cardWeight: (actorId, cardId) => {
           const actor = k.entity(actorId);
           const a = state.actors[actorId];
-          const card = cardMap.get(cardId);
+          const card = findCard(cardId);
           if (!actor || !a || !card) return 0;
           return weightOf(actor, a, card);
         },
         forceCard(actorId: number, cardId: string): boolean {
           const actor = k.entity(actorId);
           const a = state.actors[actorId];
-          const card = cardMap.get(cardId);
+          const card = findCard(cardId);
           if (!actor || !a || !card) return false;
           if (a.cardId !== null) endCurrent(actor, a, 'replaced');
           if (!gateCommit(actor, card)) {
@@ -350,6 +357,15 @@ export function createCardDrawModule(opts: CardDrawOptions = {}): GameplayModule
 
       k.addSystem(behavior);
       k.provide(CARD_DRAW_MODULE_ID, api);
+
+      // ---- 引擎信号接入：别的玩法不 import 本模块，只通过引擎信号协作 ----
+      // 1) 结束当前卡：契约助手 finishCard(k, actorId) → signal('card-draw.finish', actorId)
+      k.onSignal(SIGNAL.cardFinish, (actorId) => api.finish(Number(actorId)));
+      // 2) 棋子生成（pawn.spawnPawn 发 signal('pawn.spawned', actor)）→ 自动纳入抽卡
+      k.onSignal(SIGNAL.pawnSpawned, (actor) => {
+        const e = actor as Entity | undefined;
+        if (e && typeof e.id === 'number') api.enroll(e.id);
+      });
     },
 
     /** 实体迁出（handoff 第一步）：把该 actor 的抽卡状态打包，并从源 shard 的队列/actor 表摘除；没 enroll 过则无状态可带 */

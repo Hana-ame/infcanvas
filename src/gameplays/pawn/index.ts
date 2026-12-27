@@ -15,9 +15,10 @@
  *  5. 全局命令 `spawnPawn`（args 直接当字段：{ name?, needs? … }）—— 服务器 / Sequencer 的白名单命令
  *
  * 不做什么：需求衰减、抽卡规则、权重、具体卡 —— 全部在各自玩法模块里。
+ * 也不认识别的玩法插件：生成后只发引擎信号 SIGNAL.pawnSpawned（抽卡插件自己订阅来 enroll）。
  */
 import type { Entity, GameplayModule, Kernel } from '../../engine';
-import { getCardDraw } from '../card-draw';
+import { SIGNAL } from '../contracts';
 
 export const PAWN_MODULE_ID = 'pawn';
 
@@ -54,14 +55,15 @@ export function createPawnModule(opts: PawnOptions = {}): GameplayModule {
 
   return {
     id: PAWN_MODULE_ID,
-    requires: ['card-draw'],
+    // 插件独立：不 requires 任何别的玩法（抽卡插件挂了会订阅 SIGNAL.pawnSpawned 自动 enroll；没挂也能生成棋子）
     setup(k: Kernel) {
-      const cd = getCardDraw(k);
       const spawnHooks: PawnSpawnHook[] = [];
 
       function spawnPawn(fields: Record<string, unknown> = {}): Entity {
+        // k.spawn 里会跑引擎级 onSpawn('pawn') 钩子（world/needs 等插件挂的默认字段）
         const e = k.spawn('pawn', { ...initialFields, name: defaultName, ...fields });
-        cd.enroll(e.id); // 棋子默认是抽卡演员（账本随实体走 → handoff 自动带走）
+        // 引擎信号：订阅方（card-draw）把棋子纳入抽卡；没订阅 = 无操作
+        k.signal(SIGNAL.pawnSpawned, e);
         for (const h of spawnHooks) h(e, k);
         return e;
       }
