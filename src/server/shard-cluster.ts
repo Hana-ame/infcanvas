@@ -133,10 +133,13 @@ export abstract class ShardedCluster {
       throw new Error(`keepLastTicks 必须是非负整数：${String(keepLastTicks)}`);
     }
     const cutoff = Math.max(0, this._tick - keepLastTicks);
+    const prevBase = this.baseTick;
     let removed = 0;
     while (removed < this.commandLog.length && this.commandLog[removed].tick < cutoff) removed++;
     if (removed > 0) this.commandLog.splice(0, removed);
     if (cutoff > this.baseTick) this.baseTick = cutoff;
+    // 日志/基准变化也是一次状态代际变化：作废并发进行中的 snapshot()，避免旧 shards 配新截断日志
+    if (removed > 0 || this.baseTick !== prevBase) this.stateEpoch++;
     return { removed, baseTick: this.baseTick };
   }
 

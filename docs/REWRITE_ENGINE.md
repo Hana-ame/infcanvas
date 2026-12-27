@@ -652,3 +652,9 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 **剩余（Gemini 建议项）**：可观测性 `stats()`；TLS/mTLS。
 
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **84 files / 785 passed**（纯引擎分支）。
+
+**Gemini 第十轮复核**：贴 `56e76eb` 完整 diff 审阅（会话 `https://gemini.google.com/app/d2e288f5b65152c5`）：5 个关注点全部成立，**未引入 P0/P1，仍可作为独立旁路底座合入**；提 2 个低风险 P2，已顺手收口：
+1) `ShardedCluster.compactCommandLog` 在发生移除或 `baseTick` 前进时递增 `stateEpoch++`，使并发中的 `snapshot()` 触发既有的作废语义（避免旧 shards 配新截断日志）。
+2) 补第 5 例测试：Sequencer `commandLogKeepTicks=0` 下，当前 tick 未广播的 `$handoff` tail 在 `compactCommandLog(0)` 后仍保留，下一帧照常广播且客户端逐位对账一致，广播后才被自动压缩掉。
+
+**验证（第十轮后）**：`npx tsc --noEmit` 0 错；`npx vitest run` → **84 files / 786 passed**。

@@ -11,7 +11,7 @@
  */
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { Cluster, compareHashes, type ShardSpec } from '../engine';
+import { Cluster, compareHashes, HANDOFF_COMMAND, type ShardSpec } from '../engine';
 import { WorkerCluster } from '../server/cluster-worker';
 import { Sequencer, SequencerClient } from '../server/sequencer';
 import { createDemoModules } from './helpers/demo-modules';
@@ -195,6 +195,47 @@ describe('commandLog 压缩 / checkpoint', () => {
     } finally {
       c1.close();
       c2?.close();
+      await seq.stop();
+    }
+  }, 30000);
+
+  it('压缩后未广播 handoff tail 仍保留并随下一帧广播（手动压 0 + step 自动压 0 均不丢）', async () => {
+    const sp = demoSpects();
+    const seq = await Sequencer.start({
+      seed: 35,
+      dt: 0.5,
+      shards: sp,
+      autoTick: false,
+      allowCommands: ['spawn'],
+      commandLogKeepTicks: 0,
+    });
+    const c = await SequencerClient.connect(seq.url, { specs: sp });
+    try {
+      await c.send('spawn', { name: 'mover' }, 'A');
+      await seq.step();
+      await c.waitForFrame(0);
+      expect(c.checks.at(-1)!.ok).toBe(true);
+      expect(seq.authoritative.appliedCommands()).toHaveLength(0);
+
+      const snap = await seq.authoritative.snapshot();
+      const eid = snap.shards.A.entities.find((e) => e.kind === 'pawn')!.id;
+      await seq.handoff('A', 'B', eid); // 当前 tick=1 的未广播 handoff tail
+      expect(seq.authoritative.appliedCommands().map((x) => x.type)).toEqual([HANDOFF_COMMAND]);
+
+      // keepLastTicks=0 的 cutoff 是 currentTick，未应用/未广播的当前 tick tail 必须保留
+      const r = await seq.compactCommandLog(0);
+      expect(r.removed).toBe(0);
+      expect(seq.authoritative.appliedCommands().map((x) => x.type)).toEqual([HANDOFF_COMMAND]);
+
+      const f = await seq.step();
+      expect(f.commands.map((x) => x.type)).toEqual([HANDOFF_COMMAND]);
+      await c.waitForFrame(1);
+      expect(c.checks.at(-1)!.ok).toBe(true);
+      expect(c.replica.stateHash()).toBe(seq.authoritative.stateHash());
+      // 下一帧广播完才被自动压缩掉（不会再留着旧 handoff）
+      expect(seq.authoritative.appliedCommands()).toHaveLength(0);
+    } finally {
+      c.close();
       await seq.stop();
     }
   }, 30000);
