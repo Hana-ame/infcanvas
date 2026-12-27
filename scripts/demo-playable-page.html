@@ -1,0 +1,1468 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>infcanvas v4 · 本地单权威可玩演示</title>
+<style>
+  :root {
+    --bg: #0b111c;
+    --panel: #141c2c;
+    --panel2: #1a2437;
+    --line: #2a3855;
+    --text: #e8eefb;
+    --muted: #97a7c6;
+    --accent: #2dd4bf;
+    --ok: #34d399;
+    --bad: #f87171;
+    --warn: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    line-height: 1.6;
+  }
+  header { padding: 22px 22px 6px; max-width: 1120px; margin: 0 auto; }
+  h1 { font-size: 21px; margin: 0 0 6px; }
+  p.sub { margin: 0 0 12px; color: var(--muted); font-size: 13.5px; }
+  .statusbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 12.5px; margin-bottom: 6px; }
+  .pill { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); white-space: nowrap; }
+  .pill.ok { border-color: rgba(52, 211, 153, 0.55); color: var(--ok); background: rgba(52, 211, 153, 0.1); }
+  .pill.bad { border-color: rgba(248, 113, 113, 0.6); color: var(--bad); background: rgba(248, 113, 113, 0.1); }
+  .muted { color: var(--muted); }
+  main { max-width: 1120px; margin: 0 auto; padding: 8px 22px 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+  .shard { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px; }
+  .shard-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  .shard-head h2 { font-size: 16px; margin: 0 6px 0 0; }
+  .chip { font-size: 12px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; color: var(--muted); background: var(--panel2); }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .controls button {
+    font: inherit; font-size: 13px; padding: 7px 12px; border-radius: 9px; cursor: pointer;
+    background: var(--accent); color: #06231f; border: none; font-weight: 700;
+  }
+  .controls button:hover { filter: brightness(1.1); }
+  .empty { color: var(--muted); font-size: 13px; padding: 14px 4px; }
+  .pawn { background: var(--panel2); border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; margin-bottom: 10px; }
+  .pawn-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+  .pawn-head b { font-size: 14px; }
+  .pid { font-size: 11.5px; color: var(--muted); }
+  .card { margin-left: auto; font-size: 12px; color: var(--warn); white-space: nowrap; }
+  .need { display: grid; grid-template-columns: 36px 1fr 34px; align-items: center; gap: 8px; font-size: 12px; margin: 3px 0; }
+  .nlabel { color: var(--muted); }
+  .nbar { height: 9px; background: #0e1626; border-radius: 999px; overflow: hidden; border: 1px solid #22304a; }
+  .nbar i { display: block; height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.25s linear; }
+  .need.food .nbar i { background: #fbbf24; }
+  .need.rest .nbar i { background: #60a5fa; }
+  .need.mood .nbar i { background: #f472b6; }
+  .need.san .nbar i { background: #a78bfa; }
+  .nval { text-align: right; font-variant-numeric: tabular-nums; color: var(--text); }
+  footer { max-width: 1120px; margin: 0 auto; padding: 0 22px 30px; }
+  .footnote { color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line); padding-top: 12px; margin: 6px 0 0; }
+  code { background: var(--panel2); padding: 1px 5px; border-radius: 5px; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>infcanvas v4 · 本地单权威可玩演示</h1>
+  <p class="sub">服务器是真的：Node 里跑的 WebSocket 权威服务（单权威），分区 A/B 各在自己的线程里算；下面每个分区里有老鼠，它会自己抽卡过日子——饿了想吃、困了想睡。这页是浏览器里的前端：收下服务器发来的全量快照起一份本地副本，把服务器每回合用过的命令重放一遍，算出自己的校验码跟服务器比对。</p>
+  <div class="statusbar">
+    <span class="pill" id="conn">连接中…</span>
+    <span class="muted" id="wsurl"></span>
+    <span class="pill" id="tick">回合 —</span>
+    <span class="pill" id="sync">对账 —</span>
+    <span class="muted" id="hash"></span>
+    <span class="muted" id="ackline"></span>
+  </div>
+</header>
+<main>
+  <section class="grid" id="shards"></section>
+</main>
+<footer>
+  <p class="footnote">
+    怎么算的：服务器每个回合（1 秒游戏时间）算完发一帧，帧里带着「这个回合用了哪些操作 + 各分区校验码」；浏览器把命令喂给本地副本、照着同一份引擎代码再算一遍，两边 16 位校验码一样才对得上（绿色 ✓）。服务器只定序、路由、广播，世界是真的在各自的线程里算的；页面里那些数字、卡、存粮都来自本地副本逐帧对账后的结果。
+    刷新页面 = 重新拿最新快照从头对账。页面是单文件内嵌引擎（无外链）。
+  </p>
+</footer>
+<script>window.__PLAY__ = /*__PLAY_CONFIG__*/null;</script>
+<script>"use strict";
+var V4 = (() => {
+  var __defProp = Object.defineProperty;
+  var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  var __getOwnPropNames = Object.getOwnPropertyNames;
+  var __hasOwnProp = Object.prototype.hasOwnProperty;
+  var __export = (target, all) => {
+    for (var name in all)
+      __defProp(target, name, { get: all[name], enumerable: true });
+  };
+  var __copyProps = (to, from, except, desc) => {
+    if (from && typeof from === "object" || typeof from === "function") {
+      for (let key of __getOwnPropNames(from))
+        if (!__hasOwnProp.call(to, key) && key !== except)
+          __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+    }
+    return to;
+  };
+  var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+  // .tmp-playable-entry.ts
+  var tmp_playable_entry_exports = {};
+  __export(tmp_playable_entry_exports, {
+    Cluster: () => Cluster,
+    HANDOFF_KIND: () => HANDOFF_KIND,
+    ID_STRIDE: () => ID_STRIDE,
+    Kernel: () => Kernel,
+    PATCH_REMOVE: () => PATCH_REMOVE,
+    compareHashes: () => compareHashes,
+    createCardDrawModule: () => createCardDrawModule,
+    createKernelState: () => createKernelState,
+    createNeedsModule: () => createNeedsModule,
+    deriveShardSeed: () => deriveShardSeed,
+    entityRndStream: () => entityRndStream,
+    getCardDraw: () => getCardDraw,
+    getNeeds: () => getNeeds,
+    hashValue: () => hashValue,
+    randStream: () => randStream,
+    stableStringify: () => stableStringify,
+    statelessRand: () => statelessRand
+  });
+
+  // src/engine/state.ts
+  var ID_STRIDE = 1e6;
+  function createKernelState(seed = 1) {
+    return {
+      seed: seed >>> 0,
+      idBase: 1,
+      epoch: 0,
+      tick: 0,
+      time: 0,
+      rng: seed >>> 0,
+      nextId: 1,
+      entities: [],
+      log: [],
+      slices: {},
+      inbox: [],
+      outbox: [],
+      outSeq: 0
+    };
+  }
+
+  // src/engine/rand.ts
+  function mix32(x) {
+    x = Math.imul(x ^ x >>> 16, 2146121005);
+    x = Math.imul(x ^ x >>> 15, 2221713035);
+    return (x ^ x >>> 16) >>> 0;
+  }
+  function hashStr(s) {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+    return h >>> 0;
+  }
+  function statelessRand(seed, tick, domain, keys, counter = 0) {
+    let h = mix32(seed >>> 0 ^ 2654435769);
+    h = mix32(h ^ hashStr(domain));
+    h = mix32(h ^ Math.imul(tick | 0, 2654435761));
+    for (const key of keys) {
+      h = typeof key === "number" ? mix32(h ^ Math.imul(key | 0, 2246822507) ^ (key | 0)) : mix32(h ^ hashStr(key));
+    }
+    h = mix32(h ^ Math.imul(counter | 0, 3266489909));
+    return (h >>> 0) / 4294967296;
+  }
+  function randStream(seed, tick, domain, keys) {
+    let counter = 0;
+    return { next: () => statelessRand(seed, tick, domain, keys, counter++) };
+  }
+
+  // src/engine/parallel.ts
+  var PATCH_REMOVE = "$remove";
+  function entityRndStream(seed, tick, domain, eid) {
+    return randStream(seed, tick, domain, [eid]);
+  }
+
+  // src/engine/hash.ts
+  function stableStringify(v) {
+    if (v === null) return "null";
+    const t = typeof v;
+    if (t === "number") return Number.isFinite(v) ? JSON.stringify(v) : "null";
+    if (t === "string" || t === "boolean") return JSON.stringify(v);
+    if (t !== "object") return "null";
+    if (Array.isArray(v)) return "[" + v.map((x) => stableStringify(x)).join(",") + "]";
+    const obj = v;
+    const keys = Object.keys(obj).filter((k) => obj[k] !== void 0).sort();
+    return "{" + keys.map((k) => JSON.stringify(k) + ":" + stableStringify(obj[k])).join(",") + "}";
+  }
+  function hex8(n) {
+    return (n >>> 0).toString(16).padStart(8, "0");
+  }
+  function hashValue(v) {
+    const s = typeof v === "string" ? v : stableStringify(v);
+    let a = 2166136261;
+    let b = 668265263;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      a = Math.imul(a ^ c, 16777619);
+      b = Math.imul(b ^ c, 2246822507);
+      b = (b ^ b >>> 13) >>> 0;
+    }
+    a = mix32(a ^ mix32(s.length));
+    b = mix32(b ^ a ^ hashStr(s.slice(0, 64)));
+    return hex8(a) + hex8(b);
+  }
+
+  // src/engine/kernel.ts
+  var HANDOFF_KIND = "__handoff";
+  var Kernel = class _Kernel {
+    state;
+    /** id → 实体（state.entities 的索引，随 spawn/despawn 维护；读档构造时重建） */
+    byId = /* @__PURE__ */ new Map();
+    systems = [];
+    systemOrder = null;
+    systemBatches = null;
+    commands = /* @__PURE__ */ new Map();
+    messageHandlers = /* @__PURE__ */ new Map();
+    apis = /* @__PURE__ */ new Map();
+    mounted = [];
+    modulesById = /* @__PURE__ */ new Map();
+    parallelTasks = /* @__PURE__ */ new Map();
+    executor;
+    constructor(opts) {
+      this.executor = opts.executor ?? null;
+      this.state = opts.state ?? createKernelState(opts.seed ?? 1);
+      for (const e of this.state.entities) this.byId.set(e.id, e);
+      for (const mod of sortModules(opts.modules ?? [])) {
+        mod.setup(this);
+        this.mounted.push(mod.id);
+        this.modulesById.set(mod.id, mod);
+        for (const [taskId, fn] of Object.entries(mod.parallelTasks ?? {})) {
+          if (this.parallelTasks.has(taskId)) throw new Error(`\u5E76\u884C\u4EFB\u52A1\u91CD\u590D\uFF1A${taskId}`);
+          this.parallelTasks.set(taskId, fn);
+        }
+      }
+    }
+    static create(opts = {}) {
+      return new _Kernel(opts);
+    }
+    /** 读档：深拷贝快照（防两个 Kernel 共享引用）后重新跑模块 setup 注册代码 */
+    static fromSnapshot(snapshot, modules) {
+      const copy = JSON.parse(JSON.stringify(snapshot));
+      return new _Kernel({ state: copy, modules });
+    }
+    /** 存档：JSON 往返（顺带证明 state 里没有函数/Map 之类不可序列化的东西） */
+    snapshot() {
+      return JSON.parse(JSON.stringify(this.state));
+    }
+    /** 状态指纹（规范化 JSON → hashValue）：副本对账 / 回放校验用；同 state 必同指纹，与对象 key 插入序无关 */
+    stateHash() {
+      return hashValue(this.state);
+    }
+    // ================= 模块与模块间 API =================
+    hasModule(id) {
+      return this.mounted.includes(id);
+    }
+    moduleIds() {
+      return this.mounted;
+    }
+    /** 提供模块间共享 API（收口面）；其它模块用 k.api<T>('id') 取。重复提供 = 响亮抛错 */
+    provide(id, api) {
+      if (this.apis.has(id)) throw new Error(`api \u91CD\u590D\u63D0\u4F9B\uFF1A${id}`);
+      this.apis.set(id, api);
+    }
+    api(id) {
+      if (!this.apis.has(id)) throw new Error(`api \u672A\u63D0\u4F9B\uFF1A${id}\uFF08\u6A21\u5757\u4F9D\u8D56\u662F\u5426\u5199\u8FDB\u4E86 requires\uFF1F\uFF09`);
+      return this.apis.get(id);
+    }
+    // ================= 实体 =================
+    /**
+     * 生成实体：id 由引擎在本 shard 的 id 段 [idBase, idBase+ID_STRIDE) 内分配（跳过已被 adopt 占用的号；
+     * 永远覆盖 fields 里的同名字段），kind 由调用方定。段耗尽 → 响亮抛错。
+     */
+    spawn(kind, fields = {}) {
+      const blockEnd = this.state.idBase + ID_STRIDE;
+      let id = this.state.nextId;
+      while (this.byId.has(id)) id++;
+      if (id >= blockEnd) throw new Error(`shard \u5B9E\u4F53 id \u6BB5\u8017\u5C3D\uFF08idBase=${this.state.idBase}\uFF09`);
+      this.state.nextId = id + 1;
+      const entity = { ...fields, id, kind };
+      this.state.entities.push(entity);
+      this.byId.set(entity.id, entity);
+      return entity;
+    }
+    despawn(id) {
+      const entity = this.byId.get(id);
+      if (!entity) return false;
+      this.byId.delete(id);
+      const i = this.state.entities.indexOf(entity);
+      if (i >= 0) this.state.entities.splice(i, 1);
+      return true;
+    }
+    entity(id) {
+      return this.byId.get(id);
+    }
+    /** 全部实体（生成序）；带 kind 时按 kind 过滤。返回数组快照的只读视图，别在循环里改它。 */
+    entities(kind) {
+      return kind === void 0 ? this.state.entities : this.state.entities.filter((e) => e.kind === kind);
+    }
+    /**
+     * 收编一个带既有 id 的实体（跨 shard handoff 用）：id/kind 校验、id 冲突 → 响亮抛错。
+     * 只有 id 落在本 shard 自己的 id 段（[idBase, idBase+ID_STRIDE)）才把 nextId 前移（id + 1）；
+     * 别的 shard 迁来的 id 不动本 shard 的分配游标 —— 各 shard 的 id 段互不相交，永不撞号。
+     */
+    adopt(raw) {
+      if (!raw || typeof raw !== "object") throw new Error("adopt \u9700\u8981\u5B9E\u4F53\u5BF9\u8C61");
+      const { id, kind, ...fields } = raw;
+      if (!Number.isInteger(id) || id <= 0) throw new Error(`adopt \u5B9E\u4F53 id \u975E\u6CD5\uFF1A${String(id)}`);
+      if (typeof kind !== "string" || kind === "") throw new Error(`adopt \u5B9E\u4F53 kind \u975E\u6CD5\uFF1A${String(kind)}`);
+      if (this.byId.has(id)) throw new Error(`adopt \u5B9E\u4F53 id \u51B2\u7A81\uFF1A${id}`);
+      const entity = { ...fields, id, kind };
+      this.state.entities.push(entity);
+      this.byId.set(id, entity);
+      const inOwnBlock = id >= this.state.idBase && id < this.state.idBase + ID_STRIDE;
+      if (inOwnBlock && id >= this.state.nextId) this.state.nextId = id + 1;
+      return entity;
+    }
+    /**
+     * 实体迁出（handoff 第一步）：逐模块调 handoffOut 打包 → 从本 shard despawn → 返回 HandoffPacket。
+     * 实体不存在返回 null。包是纯 JSON（模块状态 + 实体字段），由 Cluster 经 HANDOFF_KIND 消息送到目标 shard。
+     */
+    exportEntity(eid) {
+      const e = this.byId.get(eid);
+      if (!e) return null;
+      const modules = {};
+      for (const m of this.modulesById.values()) {
+        if (!m.handoffOut) continue;
+        const data = m.handoffOut(this, eid);
+        if (data !== void 0) modules[m.id] = data;
+      }
+      const entity = JSON.parse(JSON.stringify(e));
+      this.despawn(eid);
+      return { entity, modules };
+    }
+    /** 实体迁入（handoff 第二步）：adopt（id 不变）+ 逐模块 handoffIn 恢复状态 */
+    importEntity(packet) {
+      const entity = this.adopt(packet.entity);
+      for (const [modId, data] of Object.entries(packet.modules ?? {})) {
+        const m = this.modulesById.get(modId);
+        m?.handoffIn?.(this, entity.id, data);
+      }
+      return entity;
+    }
+    // ================= 模块持久状态岛 =================
+    /** 取模块自己的 slice；不存在就用 init 建一份并写进 state.slices。state 随 snapshot 一起走。 */
+    slice(key, init) {
+      if (!(key in this.state.slices)) this.state.slices[key] = init();
+      return this.state.slices[key];
+    }
+    // ================= 系统管线 =================
+    addSystem(def) {
+      if (this.systems.some((s) => s.id === def.id)) throw new Error(`\u7CFB\u7EDF\u5DF2\u5B58\u5728\uFF1A${def.id}`);
+      this.systems.push(def);
+      this.systemOrder = null;
+      this.systemBatches = null;
+    }
+    /** 系统 id（注册序，调试用） */
+    systemIds() {
+      return this.systems.map((s) => s.id);
+    }
+    /**
+     * 解析执行序：after 拓扑 + 注册序破同层（Kahn，每次取注册序最小的零入度点 → 稳定）。
+     * 首次 tick 才解析：这样后挂的模块也可以 after 先挂模块的系统。
+     */
+    resolveSystems() {
+      if (this.systemOrder) return this.systemOrder;
+      const n = this.systems.length;
+      const index = /* @__PURE__ */ new Map();
+      for (let i = 0; i < n; i++) index.set(this.systems[i].id, i);
+      const indeg = new Array(n).fill(0);
+      const dependents = Array.from({ length: n }, () => []);
+      for (let i = 0; i < n; i++) {
+        const after = new Set(this.systems[i].after ?? []);
+        for (const dep of after) {
+          const j = index.get(dep);
+          if (j === void 0) throw new Error(`\u7CFB\u7EDF ${this.systems[i].id} \u7684 after \u5F15\u7528\u4E86\u4E0D\u5B58\u5728\u7684\u7CFB\u7EDF\uFF1A${dep}`);
+          if (j === i) throw new Error(`\u7CFB\u7EDF ${this.systems[i].id} \u7684 after \u5F15\u7528\u4E86\u81EA\u5DF1`);
+          indeg[i]++;
+          dependents[j].push(i);
+        }
+      }
+      const done = new Array(n).fill(false);
+      const out = [];
+      for (let step = 0; step < n; step++) {
+        let pick = -1;
+        for (let i = 0; i < n; i++) {
+          if (!done[i] && indeg[i] === 0) {
+            pick = i;
+            break;
+          }
+        }
+        if (pick === -1) {
+          const cyclic = this.systems.filter((_, i) => !done[i]).map((s) => s.id).join(", ");
+          throw new Error(`\u7CFB\u7EDF\u4F9D\u8D56\u6210\u73AF\uFF1A${cyclic}`);
+        }
+        done[pick] = true;
+        out.push(this.systems[pick]);
+        for (const d of dependents[pick]) indeg[d]--;
+      }
+      this.systemOrder = out;
+      return out;
+    }
+    /**
+     * 并发批次（供 tickAsync 用）：按执行序把相邻的 parallel 系统合并成一批并发执行（Promise.all）——
+     * 前提是 access 声明的写集互不相交、且不读对方写的资源；不满足（或没标 parallel）就另起一批 → 串行。
+     * 标了 parallel 却没声明 access → 响亮抛错（声明式并行纪律）。
+     * 因为同批系统读写不相交，并发执行与串行执行的结果逐位一致。
+     */
+    resolveBatches() {
+      if (this.systemBatches) return this.systemBatches;
+      const order = this.resolveSystems();
+      const batches = [];
+      let cur = null;
+      for (const sys of order) {
+        if (!sys.parallel) {
+          cur = null;
+          batches.push([sys]);
+          continue;
+        }
+        if (!sys.access) throw new Error(`\u7CFB\u7EDF ${sys.id} \u6807\u4E86 parallel \u4F46\u6CA1\u58F0\u660E access\uFF08reads/writes\uFF09`);
+        if (cur && cur.every((s) => accessCompatible(s.access, sys.access))) {
+          cur.push(sys);
+        } else {
+          cur = [sys];
+          batches.push(cur);
+        }
+      }
+      this.systemBatches = batches;
+      return batches;
+    }
+    /** 并发批次里的系统 id（调试 / 测试用） */
+    systemBatchIds() {
+      return this.resolveBatches().map((b) => b.map((s) => s.id));
+    }
+    // ================= 命令 =================
+    onCommand(type, handler) {
+      if (this.commands.has(type)) throw new Error(`\u547D\u4EE4\u5DF2\u5B58\u5728\uFF1A${type}`);
+      this.commands.set(type, handler);
+    }
+    command(type, args = {}) {
+      const handler = this.commands.get(type);
+      if (!handler) throw new Error(`\u672A\u77E5\u547D\u4EE4\uFF1A${type}`);
+      handler(this, args);
+    }
+    // ================= 时钟 / 随机 / 日志 / 跨 shard 消息 =================
+    /**
+     * 推进一 tick：先 time += dt、tick += 1、消费 inbox（上一 tick 路由来的跨 shard 消息），
+     * 再按解析好的系统序执行 update。同步版：所有系统必须同步（返回 Promise → 抛错，请改用 tickAsync）。
+     * 引擎自身不执行任何玩法——旧 Sim.step 里那些「系统循环之外的硬编码」在这里没有位置。
+     */
+    tick(dt) {
+      if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt \u5FC5\u987B\u662F\u6B63\u7684\u6709\u9650\u6570\uFF1A${dt}`);
+      this.state.time += dt;
+      this.state.tick += 1;
+      this.flushInbox();
+      for (const sys of this.resolveSystems()) {
+        const r = sys.update?.(this, dt);
+        if (r && typeof r.then === "function") {
+          throw new Error(`\u7CFB\u7EDF ${sys.id} \u662F\u5F02\u6B65\u7684\uFF08\u6216\u88AB\u6807\u6210\u4E86 parallel\uFF09\uFF1A\u8BF7\u7528 tickAsync(dt) \u9A71\u52A8`);
+        }
+      }
+    }
+    /**
+     * 异步版 tick：按 resolveBatches() 的批次跑系统——单系统批 await，多系统批（parallel + access 互不相交）
+     * Promise.all 并发；系统里的 await k.parallelForEach(...) 也会在这里被等完。
+     * 除并发批次外，时间 / tick / inbox 语义与同步 tick 完全一致。
+     */
+    async tickAsync(dt) {
+      if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt \u5FC5\u987B\u662F\u6B63\u7684\u6709\u9650\u6570\uFF1A${dt}`);
+      this.state.time += dt;
+      this.state.tick += 1;
+      this.flushInbox();
+      for (const batch of this.resolveBatches()) {
+        if (batch.length === 1) {
+          await batch[0].update?.(this, dt);
+        } else {
+          await Promise.all(batch.map((s) => s.update?.(this, dt)));
+        }
+      }
+    }
+    /**
+     * 按实体并行：对 kind 的每个实体跑已注册的纯函数任务（模块 parallelTasks[taskId]），
+     * 只读实体字段拷贝 + 该实体的无状态随机流 randStream(seed, tick, domain, [eid])；
+     * 任务返回的 patch 按 eid 升序合并回实体（null = 不改；{ $remove: true } = despawn）。
+     * 配了 executor（worker 线程池）→ 发出去多核跑；没配 → 本线程内联串行跑同一任务（两者结果逐位一致）。
+     * 只能在系统 update 里用（tickAsync 驱动），返回实际应用了 patch 的实体数。
+     */
+    async parallelForEach(kind, taskId, params, opts = {}) {
+      const fn = this.parallelTasks.get(taskId);
+      if (!this.executor && !fn) throw new Error(`\u5E76\u884C\u4EFB\u52A1\u672A\u6CE8\u518C\uFF1A${taskId}`);
+      const domain = opts.domain ?? taskId;
+      const targets = this.state.entities.filter((e) => e.kind === kind).sort((a, b) => a.id - b.id);
+      if (targets.length === 0) return 0;
+      const seed = this.state.seed;
+      const tick = this.state.tick;
+      const views = targets.map((e) => JSON.parse(JSON.stringify(e)));
+      let patches;
+      if (this.executor) {
+        patches = await this.executor.run({ taskId, seed, tick, domain, entities: views, params });
+        if (!Array.isArray(patches) || patches.length !== targets.length) {
+          throw new Error(`\u5E76\u884C\u4EFB\u52A1 ${taskId} \u8FD4\u56DE\u7684\u7ED3\u679C\u6570\u4E0D\u5BF9\uFF1A\u671F\u671B ${targets.length}`);
+        }
+      } else {
+        patches = [];
+        for (const v of views) patches.push(fn(v, entityRndStream(seed, tick, domain, v.id), params));
+      }
+      let applied = 0;
+      for (let i = 0; i < targets.length; i++) {
+        const patch = patches[i];
+        if (!patch) continue;
+        const cur = this.byId.get(targets[i].id);
+        if (!cur) continue;
+        if (patch[PATCH_REMOVE] === true) {
+          this.despawn(cur.id);
+          applied++;
+          continue;
+        }
+        for (const [key, val] of Object.entries(patch)) {
+          if (key === "id" || key === "kind" || key === PATCH_REMOVE) {
+            throw new Error(`\u5E76\u884C\u4EFB\u52A1 ${taskId} \u4E0D\u80FD\u6539\u5B9E\u4F53\u5B57\u6BB5\uFF1A${key}`);
+          }
+          cur[key] = val;
+        }
+        applied++;
+      }
+      return applied;
+    }
+    /** 推进 seconds 秒（步数 = floor(seconds / dt)，步长 dt） */
+    run(seconds, dt = 1) {
+      if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`run dt \u5FC5\u987B\u662F\u6B63\u7684\u6709\u9650\u6570\uFF1A${dt}`);
+      const steps = Math.floor(seconds / dt + 1e-9);
+      for (let i = 0; i < steps; i++) this.tick(dt);
+    }
+    /**
+     * 单 shard 串行随机源：mulberry32（与 src/sim/rng.ts 同一算法），内态直接读写 state.rng。
+     * 旧代码把 rng 放在闭包里再手写 getState/setState 同步进存档；这里内态本来就是 state 的一部分，
+     * snapshot/fromSnapshot 自动带上，不会出现「忘了同步 rng」的存档分叉。
+     * 注意：它是有游标的单流，结果依赖调用顺序 → 只有「该 shard 内严格串行」的代码能用；
+     * 按实体并行 / 跨 shard 迁移 / 想顺序无关的代码，改用无状态的 k.rand()。
+     */
+    rng() {
+      const a = this.state.rng + 1831565813 | 0;
+      this.state.rng = a >>> 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    }
+    /**
+     * 无状态计数器式随机：值只由 (seed, tick, domain, keys…) 哈希决定，与调用顺序无关。
+     * 这是「多核协同」的随机原语：并行执行先后、shard 拆分方式、实体迁移都不改结果。
+     * 同一 tick 内要连续抽多个数：传不同 key（如实体 id / 序号），或用 randStream()。
+     */
+    rand(domain, ...keys) {
+      return statelessRand(this.state.seed, this.state.tick, domain, keys, 0);
+    }
+    /** rand 的流版本：同一 (domain, keys) 下依次取 counter = 0,1,2…；只在当前 tick 有效 */
+    randStream(domain, ...keys) {
+      const seed = this.state.seed;
+      const tick = this.state.tick;
+      let counter = 0;
+      return { next: () => statelessRand(seed, tick, domain, keys, counter++) };
+    }
+    log(text) {
+      this.state.log.push({ time: this.state.time, text });
+    }
+    /**
+     * 注册跨 shard 消息 handler：kind 唯一；重复注册响亮抛错（拼写错 kind 不会静默）。
+     * handler 在 Kernel.tick 开头（time/tick 推进之后、系统之前）按 inbox 顺序被调用。
+     */
+    onMessage(kind, handler) {
+      if (kind === HANDOFF_KIND) throw new Error(`\u6D88\u606F kind ${HANDOFF_KIND} \u662F\u5F15\u64CE\u4FDD\u7559\u7684\uFF08\u5B9E\u4F53 handoff\uFF09`);
+      if (this.messageHandlers.has(kind)) throw new Error(`\u6D88\u606F\u5904\u7406\u5DF2\u5B58\u5728\uFF1A${kind}`);
+      this.messageHandlers.set(kind, handler);
+    }
+    /**
+     * 发一条跨 shard 消息：写 state.outbox，由 Cluster 在 tick 边界路由（dueTick = 下一 tick）。
+     * 同一 shard 连续发的消息带单调 seq；接收方按 (from, seq) 顺序看到它们。
+     */
+    send(to, kind, data = null) {
+      const msg = { to, kind, data, seq: this.state.outSeq++ };
+      this.state.outbox.push(msg);
+    }
+    /**
+     * 消费 state.inbox：HANDOFF_KIND 走内置 importEntity（实体迁入），其余按 onMessage 注册表派发；
+     * 无 handler 的 kind 静默忽略（前向兼容：老 shard 不认识新消息）。
+     */
+    flushInbox() {
+      const inbox = this.state.inbox;
+      if (inbox.length === 0) return;
+      this.state.inbox = [];
+      for (const msg of inbox) {
+        if (msg.kind === HANDOFF_KIND) {
+          this.importEntity(msg.data);
+          continue;
+        }
+        const h = this.messageHandlers.get(msg.kind);
+        if (h) h(this, msg);
+      }
+    }
+  };
+  function accessCompatible(a, b) {
+    const aw = new Set(a.writes ?? []);
+    const bw = new Set(b.writes ?? []);
+    for (const w of aw) {
+      if (bw.has(w)) return false;
+      if ((b.reads ?? []).includes(w)) return false;
+    }
+    for (const w of bw) {
+      if ((a.reads ?? []).includes(w)) return false;
+    }
+    return true;
+  }
+  function sortModules(list) {
+    const byId = /* @__PURE__ */ new Map();
+    for (const m of list) {
+      if (byId.has(m.id)) throw new Error(`\u6A21\u5757\u91CD\u590D\uFF1A${m.id}`);
+      byId.set(m.id, m);
+    }
+    const indeg = /* @__PURE__ */ new Map();
+    const dependents = /* @__PURE__ */ new Map();
+    for (const m of list) {
+      const reqs = [...new Set(m.requires ?? [])];
+      indeg.set(m.id, reqs.length);
+      for (const r of reqs) {
+        if (!byId.has(r)) throw new Error(`\u6A21\u5757 ${m.id} \u4F9D\u8D56\u7684 ${r} \u4E0D\u5728\u6A21\u5757\u6E05\u5355\u4E2D`);
+        const arr = dependents.get(r);
+        if (arr) arr.push(m.id);
+        else dependents.set(r, [m.id]);
+      }
+    }
+    const queue = [];
+    for (const m of list) if ((indeg.get(m.id) ?? 0) === 0) queue.push(m.id);
+    const out = [];
+    while (queue.length > 0) {
+      const id = queue.shift();
+      out.push(byId.get(id));
+      for (const next of dependents.get(id) ?? []) {
+        const left = (indeg.get(next) ?? 0) - 1;
+        indeg.set(next, left);
+        if (left === 0) queue.push(next);
+      }
+    }
+    if (out.length !== list.length) {
+      const cyclic = list.filter((m) => !out.includes(m)).map((m) => m.id);
+      throw new Error(`\u6A21\u5757\u4F9D\u8D56\u6210\u73AF\uFF1A${cyclic.join(", ")}`);
+    }
+    return out;
+  }
+
+  // src/engine/cluster.ts
+  function compareHashes(local, remote) {
+    const diffs = [];
+    if (local.tick !== remote.tick) diffs.push(`tick: ${local.tick} \u2260 ${remote.tick}`);
+    const ids = [.../* @__PURE__ */ new Set([...Object.keys(local.shards), ...Object.keys(remote.shards)])].sort();
+    for (const id of ids) {
+      if (local.shards[id] !== remote.shards[id]) {
+        diffs.push(`shard ${id}: ${local.shards[id] ?? "\u2205"} \u2260 ${remote.shards[id] ?? "\u2205"}`);
+      }
+    }
+    if (local.pending !== remote.pending) diffs.push(`pending: ${local.pending} \u2260 ${remote.pending}`);
+    return { ok: diffs.length === 0, diffs };
+  }
+  function deriveShardSeed(seed, shardId) {
+    let h = 2166136261 ^ seed >>> 0;
+    for (let i = 0; i < shardId.length; i++) h = Math.imul(h ^ shardId.charCodeAt(i), 16777619);
+    h = Math.imul(h ^ h >>> 16, 2146121005);
+    return (h ^ h >>> 15) >>> 0;
+  }
+  function clone(v) {
+    return JSON.parse(JSON.stringify(v));
+  }
+  function applyIdBlock(k, rank) {
+    const base = 1 + rank * ID_STRIDE;
+    k.state.idBase = base;
+    k.state.nextId = base;
+  }
+  function compareInbox(a, b) {
+    if (a.from !== b.from) return a.from < b.from ? -1 : 1;
+    return a.seq - b.seq;
+  }
+  var Cluster = class _Cluster {
+    seed;
+    /** 全部 shard id（按 id 字典序固定：与 shards 传入顺序无关） */
+    shardIds;
+    kernels = /* @__PURE__ */ new Map();
+    specs = /* @__PURE__ */ new Map();
+    /** 已路由、待下个 tick 起点灌进 inbox（每个 shard 的数组按 (from, seq) 排好序） */
+    pending = /* @__PURE__ */ new Map();
+    /** 未到 tick 的命令（按 (tick, seq) 排序） */
+    queue = [];
+    /** 已应用命令日志（append-only） */
+    commandLog = [];
+    _tick = 0;
+    _droppedStale = 0;
+    constructor(opts) {
+      this.seed = opts.seed >>> 0;
+      const ids = opts.shards.map((s) => s.id);
+      if (new Set(ids).size !== ids.length) throw new Error(`shard id \u91CD\u590D\uFF1A${ids.join(", ")}`);
+      this.shardIds = [...ids].sort();
+      for (const spec of opts.shards) {
+        const seed = spec.seed ?? deriveShardSeed(this.seed, spec.id);
+        const k = Kernel.create({ seed, modules: spec.modules });
+        applyIdBlock(k, this.shardIds.indexOf(spec.id));
+        this.kernels.set(spec.id, k);
+        this.pending.set(spec.id, []);
+        this.specs.set(spec.id, spec);
+      }
+    }
+    static create(opts) {
+      return new _Cluster(opts);
+    }
+    /** 从快照恢复：重放模块 setup 到旧 state 上，pending 在途消息与命令日志一并恢复 */
+    static fromSnapshot(snap, specs) {
+      const c = new _Cluster({ seed: snap.seed, shards: specs });
+      for (const id of c.shardIds) {
+        const spec = specs.find((s) => s.id === id);
+        const st = clone(snap.shards[id]);
+        if (!st) throw new Error(`\u5FEB\u7167\u7F3A\u5C11 shard ${id} \u7684\u72B6\u6001`);
+        c.kernels.set(id, Kernel.create({ state: st, modules: spec.modules }));
+        c.pending.set(id, clone(snap.pending[id] ?? []));
+      }
+      c._tick = snap.tick;
+      c.commandLog.push(...clone(snap.commandLog));
+      return c;
+    }
+    /** 当前公共 tick（下一次 Cluster.tick 处理的就是这个 tick 的命令） */
+    get currentTick() {
+      return this._tick;
+    }
+    /** 已应用命令日志（只读视图；append-only，= 权威输入的完整历史，可拿去另起一个 Cluster 重放） */
+    appliedCommands() {
+      return this.commandLog;
+    }
+    /** 被 epoch 围栏丢弃的过期消息条数（resetShard 作废的 + 投递时世代不匹配的） */
+    get droppedStaleCount() {
+      return this._droppedStale;
+    }
+    kernel(id) {
+      const k = this.kernels.get(id);
+      if (!k) throw new Error(`\u672A\u77E5 shard\uFF1A${id}`);
+      return k;
+    }
+    /** 有没有这个 shard（不抛错的探针；Sequencer 校验命令 target 用） */
+    hasShard(id) {
+      return this.kernels.has(id);
+    }
+    /** shard 当前状态世代（= kernel.state.epoch） */
+    epochOf(id) {
+      return this.kernel(id).state.epoch;
+    }
+    /**
+     * 提交命令：必须 tick >= 当前 tick。同一 tick 内按 seq 全序应用（seq 可重复提交后补，会重排）。
+     */
+    submit(cmd) {
+      if (!Number.isInteger(cmd.tick) || cmd.tick < this._tick) {
+        throw new Error(`\u547D\u4EE4 tick \u975E\u6CD5\uFF1A${cmd.tick}\uFF08\u5F53\u524D ${this._tick}\uFF09`);
+      }
+      if (!Number.isInteger(cmd.seq)) throw new Error(`\u547D\u4EE4 seq \u5FC5\u987B\u662F\u6574\u6570\uFF1A${cmd.seq}`);
+      this.queue.push(cmd);
+      this.queue.sort((a, b) => a.tick - b.tick || a.seq - b.seq);
+    }
+    /** 推进一个全局 tick（barrier）：见文件头管线（同步版：系统必须同步） */
+    tick(dt) {
+      if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt \u5FC5\u987B\u662F\u6B63\u7684\u6709\u9650\u6570\uFF1A${dt}`);
+      const T = this._tick;
+      this.deliverInbox();
+      this.applyCommands(T);
+      for (const id of this.shardIds) this.kernels.get(id).tick(dt);
+      this.routeOutboxes();
+      this._tick = T + 1;
+    }
+    /** 异步版 tick（管线同 tick；各 shard 用 kernel.tickAsync，支持异步系统 / parallelForEach） */
+    async tickAsync(dt) {
+      if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt \u5FC5\u987B\u662F\u6B63\u7684\u6709\u9650\u6570\uFF1A${dt}`);
+      const T = this._tick;
+      this.deliverInbox();
+      this.applyCommands(T);
+      for (const id of this.shardIds) await this.kernels.get(id).tickAsync(dt);
+      this.routeOutboxes();
+      this._tick = T + 1;
+    }
+    /**
+     * 实体 handoff：把实体从 from shard 迁到 to shard（id 不变、模块状态随包）。
+     * 立刻生效于源 shard（摘除 + 逐模块 handoffOut 打包），消息直接路由进目标 pending（带源 shard 的 seq 序号），
+     * 目标 shard 在下一 tick 开头收编（HANDOFF_KIND → importEntity）。失败（没有实体 / 源=目标 / 未知目标）抛错且不动源状态。
+     */
+    handoff(from, to, eid) {
+      const src = this.kernel(from);
+      this.kernel(to);
+      if (from === to) throw new Error(`handoff \u6E90\u4E0E\u76EE\u6807\u76F8\u540C\uFF1A${from}`);
+      const packet = src.exportEntity(eid);
+      if (!packet) throw new Error(`shard ${from} \u6CA1\u6709\u5B9E\u4F53 ${eid}`);
+      const target = this.pending.get(to);
+      const toEpoch = this.epochOf(to);
+      target.push({ from, fromEpoch: src.state.epoch, toEpoch, kind: HANDOFF_KIND, data: packet, seq: src.state.outSeq++ });
+      if (target.length > 1) target.sort(compareInbox);
+    }
+    /**
+     * 重置 shard（搬机器 / 崩溃重载 / 换世界）：epoch +1，旧世代路由给它的在途消息全部作废。
+     * 不给 state = 用 seed 重新开一局（缺省子种子不变）；给 state = 从这份状态续跑（epoch 仍 +1）。
+     */
+    resetShard(id, opts = {}) {
+      const old = this.kernel(id);
+      const nextEpoch = old.state.epoch + 1;
+      const base = opts.state ? clone(opts.state) : createKernelState(opts.seed ?? deriveShardSeed(this.seed, id));
+      base.epoch = nextEpoch;
+      const spec = this.specs.get(id);
+      const k = Kernel.create({ state: base, modules: spec.modules });
+      if (!opts.state) applyIdBlock(k, this.shardIds.indexOf(id));
+      this.kernels.set(id, k);
+      this._droppedStale += this.pending.get(id).length;
+      this.pending.set(id, []);
+      return k;
+    }
+    // ================= 对账指纹 =================
+    hashes() {
+      const shards = {};
+      const pending = {};
+      for (const id of this.shardIds) {
+        shards[id] = this.kernels.get(id).stateHash();
+        pending[id] = this.pending.get(id);
+      }
+      return { tick: this._tick, shards, pending: hashValue(pending) };
+    }
+    /** 全集群指纹：hash(tick, 各 shard stateHash, pending 哈希) */
+    stateHash() {
+      return hashValue(this.hashes());
+    }
+    snapshot() {
+      const shards = {};
+      const pending = {};
+      for (const id of this.shardIds) {
+        shards[id] = this.kernels.get(id).snapshot();
+        pending[id] = clone(this.pending.get(id));
+      }
+      return { seed: this.seed, tick: this._tick, shards, pending, commandLog: clone(this.commandLog) };
+    }
+    // ================= 管线分段（tick / tickAsync 共用） =================
+    /** 1) pending → inbox；toEpoch 与目标当前 epoch 不符的消息丢弃（围栏） */
+    deliverInbox() {
+      for (const id of this.shardIds) {
+        const k = this.kernels.get(id);
+        const inbox = this.pending.get(id);
+        if (inbox.length === 0) continue;
+        this.pending.set(id, []);
+        for (const m of inbox) {
+          if (m.toEpoch !== k.state.epoch) {
+            this._droppedStale++;
+            continue;
+          }
+          k.state.inbox.push(m);
+        }
+      }
+    }
+    /** 2) 本 tick 命令按 seq 全序应用（queue[0] 永远是最早的未应用命令） */
+    applyCommands(T) {
+      while (this.queue.length > 0 && this.queue[0].tick <= T) {
+        const cmd = this.queue.shift();
+        if (cmd.tick < T) throw new Error(`\u547D\u4EE4 tick ${cmd.tick} \u5DF2\u8FC7\u671F\uFF08\u5F53\u524D ${T}\uFF09`);
+        if (cmd.target === "*") {
+          for (const id of this.shardIds) this.kernels.get(id).command(cmd.type, cmd.args ?? {});
+        } else {
+          this.kernel(cmd.target).command(cmd.type, cmd.args ?? {});
+        }
+        this.commandLog.push(cmd);
+      }
+    }
+    /** 4) 收 outbox → 盖世代章 → 路由到目标 pending，目标 inbox 按 (from, seq) 排序 */
+    routeOutboxes() {
+      for (const id of this.shardIds) {
+        const k = this.kernels.get(id);
+        if (k.state.outbox.length === 0) continue;
+        const out = k.state.outbox;
+        k.state.outbox = [];
+        const fromEpoch = k.state.epoch;
+        for (const m of out) {
+          const target = this.pending.get(m.to);
+          if (!target) throw new Error(`shard ${id} \u53D1\u7ED9\u672A\u77E5 shard\uFF1A${m.to}`);
+          const toEpoch = this.kernels.get(m.to).state.epoch;
+          target.push({ from: id, fromEpoch, toEpoch, kind: m.kind, data: m.data, seq: m.seq });
+        }
+      }
+      for (const id of this.shardIds) {
+        const arr = this.pending.get(id);
+        if (arr.length > 1) arr.sort(compareInbox);
+      }
+    }
+  };
+
+  // src/gameplays/card-draw/index.ts
+  var CARD_DRAW_MODULE_ID = "card-draw";
+  function getCardDraw(k) {
+    return k.api(CARD_DRAW_MODULE_ID);
+  }
+  function createCardDrawModule(opts = {}) {
+    const defaultDurationSec = opts.defaultDurationSec ?? 4;
+    const masteryGain = opts.masteryGain ?? 1.5;
+    const masteryDecayPerSec = opts.masteryDecayPerSec ?? 0.02;
+    const masteryCap = opts.masteryCap ?? 100;
+    return {
+      id: CARD_DRAW_MODULE_ID,
+      setup(k) {
+        const state = k.slice(CARD_DRAW_MODULE_ID, () => ({ order: [], actors: {} }));
+        const cards = [];
+        const cardMap = /* @__PURE__ */ new Map();
+        const weightHooks = [];
+        const beforeCommitHooks = [];
+        const endHooks = [];
+        const drawGates = [];
+        const STUN = { id: "_stun", label: "\u6123\u4F4F", series: "_none", weight: 0 };
+        function register(card) {
+          if (cardMap.has(card.id)) throw new Error(`\u5361\u5DF2\u5B58\u5728\uFF1A${card.id}`);
+          if (!(card.weight >= 0) || !Number.isFinite(card.weight)) {
+            throw new Error(`\u5361 ${card.id} \u7684\u57FA\u7840\u6743\u91CD\u5FC5\u987B\u662F \u22650 \u7684\u6709\u9650\u6570\uFF1A${card.weight}`);
+          }
+          cardMap.set(card.id, card);
+          cards.push(card);
+        }
+        register(STUN);
+        function effectiveMastery(a, cardId, time) {
+          const e = a.mastery[cardId];
+          if (!e) return 0;
+          return Math.max(0, e.v - masteryDecayPerSec * Math.max(0, time - e.t));
+        }
+        function touchMastery(a, cardId, time) {
+          const next = Math.min(masteryCap, effectiveMastery(a, cardId, time) + masteryGain);
+          a.mastery[cardId] = { v: next, t: time };
+        }
+        function weightOf(actor, a, card) {
+          let w = card.weight;
+          for (const hook of weightHooks) w *= hook(actor, card, k);
+          w *= 0.5 + effectiveMastery(a, card.id, k.state.time) / 100;
+          return Number.isFinite(w) ? Math.max(0, w) : 0;
+        }
+        function drawFor(actor, a) {
+          const cands = [];
+          const ws = [];
+          let total = 0;
+          for (const c of cards) {
+            if (c.condition && !c.condition(actor, k)) continue;
+            const w = weightOf(actor, a, c);
+            if (!(w > 0)) continue;
+            cands.push(c);
+            ws.push(w);
+            total += w;
+          }
+          if (cands.length === 0 || !(total > 0)) return null;
+          let r = k.rng() * total;
+          for (let i = 0; i < cands.length; i++) {
+            r -= ws[i];
+            if (r <= 0) return cands[i];
+          }
+          return cands[cands.length - 1];
+        }
+        function commit(a, card) {
+          a.cardId = card.id;
+          a.busyUntil = k.state.time + (card.duration ?? defaultDurationSec);
+          a.uses[card.id] = (a.uses[card.id] ?? 0) + 1;
+          touchMastery(a, card.id, k.state.time);
+        }
+        function endCurrent(actor, a, reason) {
+          if (a.cardId === null) return;
+          const c = cardMap.get(a.cardId);
+          a.cardId = null;
+          if (c) for (const h of endHooks) h(actor, c, reason, k);
+        }
+        function gateCommit(actor, card) {
+          for (const h of beforeCommitHooks) {
+            if (!h(actor, card, k)) {
+              for (const eh of endHooks) eh(actor, card, "vetoed", k);
+              return false;
+            }
+          }
+          return true;
+        }
+        const behavior = {
+          id: "card-draw.behavior",
+          update(kk, dt) {
+            const now = kk.state.time;
+            for (const id of state.order) {
+              const a = state.actors[id];
+              if (!a) continue;
+              const actor = kk.entity(id);
+              if (!actor) continue;
+              const gateOpen = drawGates.every((g) => g(actor, kk));
+              if (now >= a.busyUntil && gateOpen) {
+                if (a.cardId !== null) endCurrent(actor, a, "expired");
+                let picked = drawFor(actor, a);
+                if (picked && !gateCommit(actor, picked)) picked = null;
+                commit(a, picked ?? STUN);
+              }
+              if (a.cardId !== null) {
+                const cur = cardMap.get(a.cardId);
+                if (!cur) {
+                  a.cardId = null;
+                  a.busyUntil = now;
+                } else {
+                  cur.action?.(actor, kk, dt);
+                }
+              }
+            }
+          }
+        };
+        const api = {
+          register,
+          card: (id) => cardMap.get(id),
+          cards: () => cards,
+          addWeightHook: (fn) => {
+            weightHooks.push(fn);
+          },
+          addBeforeCommit: (fn) => {
+            beforeCommitHooks.push(fn);
+          },
+          addOnEnd: (fn) => {
+            endHooks.push(fn);
+          },
+          addDrawGate: (fn) => {
+            drawGates.push(fn);
+          },
+          enroll(actorId) {
+            const existing = state.actors[actorId];
+            if (existing) return existing;
+            const a = { cardId: null, busyUntil: 0, uses: {}, mastery: {} };
+            state.actors[actorId] = a;
+            state.order.push(actorId);
+            return a;
+          },
+          unenroll(actorId) {
+            const a = state.actors[actorId];
+            if (!a) return;
+            const actor = k.entity(actorId);
+            if (actor) endCurrent(actor, a, "unenroll");
+            else a.cardId = null;
+            delete state.actors[actorId];
+            state.order = state.order.filter((x) => x !== actorId);
+          },
+          actor: (actorId) => state.actors[actorId],
+          effectiveMastery: (actorId, cardId) => {
+            const a = state.actors[actorId];
+            return a ? effectiveMastery(a, cardId, k.state.time) : 0;
+          },
+          cardWeight: (actorId, cardId) => {
+            const actor = k.entity(actorId);
+            const a = state.actors[actorId];
+            const card = cardMap.get(cardId);
+            if (!actor || !a || !card) return 0;
+            return weightOf(actor, a, card);
+          },
+          forceCard(actorId, cardId) {
+            const actor = k.entity(actorId);
+            const a = state.actors[actorId];
+            const card = cardMap.get(cardId);
+            if (!actor || !a || !card) return false;
+            if (a.cardId !== null) endCurrent(actor, a, "replaced");
+            if (!gateCommit(actor, card)) {
+              a.busyUntil = k.state.time;
+              return false;
+            }
+            commit(a, card);
+            return true;
+          },
+          finish(actorId) {
+            const actor = k.entity(actorId);
+            const a = state.actors[actorId];
+            if (!actor || !a || a.cardId === null) return false;
+            endCurrent(actor, a, "finished");
+            a.busyUntil = k.state.time;
+            return true;
+          },
+          draw: (actorId) => {
+            const actor = k.entity(actorId);
+            const a = state.actors[actorId];
+            if (!actor || !a) return null;
+            return drawFor(actor, a);
+          }
+        };
+        k.addSystem(behavior);
+        k.provide(CARD_DRAW_MODULE_ID, api);
+      },
+      /** 实体迁出（handoff 第一步）：把该 actor 的抽卡状态打包，并从源 shard 的队列/actor 表摘除；没 enroll 过则无状态可带 */
+      handoffOut(k, eid) {
+        const state = k.slice(CARD_DRAW_MODULE_ID, () => ({ order: [], actors: {} }));
+        const a = state.actors[eid];
+        if (!a) return void 0;
+        const orderIndex = state.order.indexOf(eid);
+        delete state.actors[eid];
+        state.order = state.order.filter((x) => x !== eid);
+        return { actor: JSON.parse(JSON.stringify(a)), orderIndex };
+      },
+      /** 实体迁入（handoff 第二步）：恢复 actor 状态，并尽量回到原队列位置（orderIndex 夹取到当前长度） */
+      handoffIn(k, eid, data) {
+        const state = k.slice(CARD_DRAW_MODULE_ID, () => ({ order: [], actors: {} }));
+        const pack = data;
+        state.actors[eid] = JSON.parse(JSON.stringify(pack.actor));
+        if (!state.order.includes(eid)) {
+          const at = Math.max(0, Math.min(state.order.length, pack.orderIndex ?? state.order.length));
+          state.order.splice(at, 0, eid);
+        }
+      }
+    };
+  }
+
+  // src/gameplays/needs/index.ts
+  var NEEDS_MODULE_ID = "needs";
+  var DEFAULTS = {
+    foodDecay: 0.15,
+    restDecay: 0.15,
+    moodDecay: 0.05,
+    sanDecay: 0.03,
+    eatFoodGain: 40,
+    eatMoodGain: 2,
+    sleepRestWild: 3,
+    initialNeeds: { food: 90, rest: 90, mood: 70, san: 90 }
+  };
+  function clamp100(v) {
+    return v < 0 ? 0 : v > 100 ? 100 : v;
+  }
+  var needsDecayTask = (e, _rnd, params) => {
+    const p = params ?? {};
+    const dt = p.dt ?? 0;
+    const r = p.rates ?? {};
+    const cur = e.needs ?? {};
+    const next = {
+      food: clamp100((cur.food ?? 0) - (r.food ?? 0) * dt),
+      rest: clamp100((cur.rest ?? 0) - (r.rest ?? 0) * dt),
+      mood: clamp100((cur.mood ?? 0) - (r.mood ?? 0) * dt),
+      san: clamp100((cur.san ?? 0) - (r.san ?? 0) * dt)
+    };
+    return { needs: next };
+  };
+  function getNeeds(k) {
+    return k.api(NEEDS_MODULE_ID);
+  }
+  function createNeedsModule(opts = {}) {
+    const rates = {
+      food: opts.foodDecay ?? DEFAULTS.foodDecay,
+      rest: opts.restDecay ?? DEFAULTS.restDecay,
+      mood: opts.moodDecay ?? DEFAULTS.moodDecay,
+      san: opts.sanDecay ?? DEFAULTS.sanDecay
+    };
+    const eatFoodGain = opts.eatFoodGain ?? DEFAULTS.eatFoodGain;
+    const eatMoodGain = opts.eatMoodGain ?? DEFAULTS.eatMoodGain;
+    const sleepRestWild = opts.sleepRestWild ?? DEFAULTS.sleepRestWild;
+    const initialNeeds = { ...DEFAULTS.initialNeeds, ...opts.initialNeeds ?? {} };
+    return {
+      id: NEEDS_MODULE_ID,
+      requires: ["card-draw"],
+      parallelTasks: { "needs.decay": needsDecayTask },
+      setup(k) {
+        const cd = getCardDraw(k);
+        const stock = k.slice(NEEDS_MODULE_ID, () => ({ food: opts.initialFood ?? 0 }));
+        function spawnPawn(fields = {}) {
+          const needs = { ...initialNeeds, ...fields.needs ?? {} };
+          const e = k.spawn("pawn", { name: fields.name ?? "\u9F20", needs });
+          cd.enroll(e.id);
+          return e;
+        }
+        function needsOf(eid) {
+          const e = k.entity(eid);
+          return e ? e.needs : void 0;
+        }
+        const decaySys = {
+          id: "needs.decay.sys",
+          parallel: true,
+          access: { reads: ["entity:pawn"], writes: ["entity:pawn"] },
+          async update(kk, dt) {
+            await kk.parallelForEach("pawn", "needs.decay", { dt, rates }, { domain: "needs.decay" });
+          }
+        };
+        k.addSystem(decaySys);
+        cd.addWeightHook((actor, card) => {
+          const n = actor.needs;
+          if (!n) return 1;
+          if (card.series === "eat") return n.food < 45 ? 4 : n.food < 55 ? 1.8 : 1;
+          if (card.series === "gather") return n.food < 45 ? 2.5 : n.food < 55 ? 1.4 : 1;
+          return 1;
+        });
+        cd.addWeightHook((actor, card) => {
+          const n = actor.needs;
+          if (!n || card.series !== "rest") return 1;
+          return n.rest < 35 ? 5 : n.rest < 50 ? 2 : 1;
+        });
+        cd.addWeightHook((actor, card) => {
+          const n = actor.needs;
+          if (!n || n.mood >= 70) return 1;
+          if (card.series === "social") return 2;
+          if (card.series === "wander") return 1.5;
+          return 1;
+        });
+        cd.addWeightHook((actor, card) => {
+          const n = actor.needs;
+          if (!n || n.san >= 40) return 1;
+          if (card.series === "fight") return 0.5;
+          if (card.series === "rest") return 1.5;
+          return 1;
+        });
+        cd.register({
+          id: "wander",
+          label: "\u95F2\u901B",
+          series: "wander",
+          weight: 3,
+          duration: 3,
+          action(actor, _kk, dt) {
+            const n = actor.needs;
+            if (!n) return;
+            n.mood = clamp100(n.mood + 0.5 * dt);
+          }
+        });
+        cd.register({
+          id: "eat",
+          label: "\u5403\u4E1C\u897F",
+          series: "eat",
+          weight: 8,
+          duration: 4,
+          condition: (actor) => {
+            const n = actor.needs;
+            return !!n && n.food < 95 && stock.food > 0;
+          },
+          action(actor) {
+            const n = actor.needs;
+            if (!n) return;
+            if (stock.food <= 0) {
+              cd.finish(actor.id);
+              return;
+            }
+            stock.food -= 1;
+            n.food = clamp100(n.food + eatFoodGain);
+            n.mood = clamp100(n.mood + eatMoodGain);
+            cd.finish(actor.id);
+          }
+        });
+        cd.register({
+          id: "sleep",
+          label: "\u7761\u89C9",
+          series: "rest",
+          weight: 6,
+          duration: 10,
+          condition: (actor) => {
+            const n = actor.needs;
+            return !!n && n.rest < 70;
+          },
+          action(actor, _kk, dt) {
+            const n = actor.needs;
+            if (!n) return;
+            n.rest = clamp100(n.rest + sleepRestWild * dt);
+            if (n.rest >= 98) cd.finish(actor.id);
+          }
+        });
+        k.onCommand("spawnPawn", (kk, args) => {
+          spawnPawn({
+            name: typeof args.name === "string" ? args.name : void 0,
+            needs: args.needs && typeof args.needs === "object" ? args.needs : void 0
+          });
+        });
+        k.onCommand("addFood", (_kk, args) => {
+          const n = Number(args.n);
+          if (Number.isFinite(n)) stock.food += n;
+        });
+        const api = {
+          spawnPawn,
+          needsOf,
+          setNeeds(eid, patch) {
+            const n = needsOf(eid);
+            if (!n) return false;
+            if (typeof patch.food === "number") n.food = clamp100(patch.food);
+            if (typeof patch.rest === "number") n.rest = clamp100(patch.rest);
+            if (typeof patch.mood === "number") n.mood = clamp100(patch.mood);
+            if (typeof patch.san === "number") n.san = clamp100(patch.san);
+            return true;
+          },
+          addFood(n) {
+            stock.food += n;
+          },
+          food: () => stock.food
+        };
+        k.provide(NEEDS_MODULE_ID, api);
+      }
+    };
+  }
+  return __toCommonJS(tmp_playable_entry_exports);
+})();
+</script>
+<script>
+(function () {
+  var cfg = window.__PLAY__;
+  var V4 = window.V4;
+  if (!cfg || !V4) return;
+
+  var wsUrl = cfg.wsUrl;
+  var shardIds = cfg.shardIds || ['A', 'B'];
+  var replica = null;
+  var dt = cfg.dt || 1;
+  var checks = 0;
+  var lastCheck = null;
+  var nextCmdId = 1;
+  var spawnSeq = 0;
+  var ws = null;
+  var reconnectTimer = 0;
+  var frameChain = Promise.resolve();
+
+  function el(id) { return document.getElementById(id); }
+  function shortHash(h) { return h ? h.slice(0, 10) + '…' : '—'; }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+
+  function specs() {
+    return shardIds.map(function (id) {
+      return { id: id, modules: [V4.createCardDrawModule(), V4.createNeedsModule(cfg.needs || {})] };
+    });
+  }
+
+  function setConn(text, cls) {
+    var c = el('conn');
+    c.textContent = text;
+    c.className = 'pill' + (cls ? ' ' + cls : '');
+  }
+
+  function connect() {
+    clearTimeout(reconnectTimer);
+    setConn('连接中…', '');
+    ws = new WebSocket(wsUrl);
+    ws.onopen = function () { setConn('已连上服务器', 'ok'); };
+    ws.onclose = function () {
+      setConn('已断开，1.5 秒后重连…', 'bad');
+      reconnectTimer = setTimeout(connect, 1500);
+    };
+    ws.onerror = function () {};
+    ws.onmessage = function (ev) {
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.t === 'snapshot') {
+        replica = V4.Cluster.fromSnapshot(msg.snapshot, specs());
+        dt = msg.dt;
+        checks = 0;
+        lastCheck = null;
+        render();
+        return;
+      }
+      if (msg.t === 'ack') {
+        if (msg.ok) el('ackline').textContent = '最近操作已编号：第 ' + msg.tick + ' 回合 · 第 ' + msg.seq + ' 条';
+        else el('ackline').textContent = '服务器拒绝了操作：' + msg.error;
+        return;
+      }
+      if (msg.t === 'frame') {
+        frameChain = frameChain
+          .then(function () { return onFrame(msg); })
+          .catch(function (err) { console.error(err); });
+      }
+    };
+  }
+
+  function onFrame(frame) {
+    if (!replica) return undefined;
+    if (frame.tick !== replica.currentTick) {
+      if (frame.tick > replica.currentTick) {
+        lastCheck = { tick: frame.tick, ok: false, diffs: ['丢了一帧：本地副本还在第 ' + replica.currentTick + ' 回合'] };
+        render();
+      }
+      return undefined;
+    }
+    for (var i = 0; i < frame.commands.length; i++) replica.submit(frame.commands[i]);
+    return replica.tickAsync(frame.dt).then(function () {
+      var recon = V4.compareHashes(replica.hashes(), frame.hashes);
+      checks++;
+      lastCheck = { tick: frame.tick, ok: recon.ok, diffs: recon.diffs };
+      render();
+    });
+  }
+
+  function send(type, args, target) {
+    if (!ws || ws.readyState !== 1) { el('ackline').textContent = '还没连上服务器'; return; }
+    ws.send(JSON.stringify({ t: 'cmd', id: nextCmdId++, type: type, args: args || {}, target: target }));
+  }
+
+  function needRow(cls, label, v) {
+    var pct = Math.max(0, Math.min(100, v));
+    return '<div class="need ' + cls + '"><span class="nlabel">' + label + '</span>' +
+      '<span class="nbar"><i style="width:' + pct.toFixed(1) + '%"></i></span>' +
+      '<span class="nval">' + Math.round(v) + '</span></div>';
+  }
+
+  function render() {
+    if (!replica) return;
+    var hashes = replica.hashes();
+    el('tick').textContent = '回合 ' + replica.currentTick;
+    el('hash').textContent = '整集群校验码 ' + shortHash(replica.stateHash());
+    if (lastCheck) {
+      var s = el('sync');
+      if (lastCheck.ok) {
+        s.className = 'pill ok';
+        s.textContent = '✓ 最近一帧一致（已核对 ' + checks + ' 帧）';
+      } else {
+        s.className = 'pill bad';
+        s.textContent = '✗ 不一致：' + lastCheck.diffs.join('；');
+      }
+    }
+
+    var html = '';
+    shardIds.forEach(function (sid) {
+      var k = replica.kernel(sid);
+      var cd = V4.getCardDraw(k);
+      var nd = V4.getNeeds(k);
+      var pawns = k.entities('pawn');
+      html += '<section class="shard">' +
+        '<div class="shard-head"><h2>分区 ' + sid + '</h2>' +
+        '<span class="chip">存粮 ' + Math.round(nd.food()) + ' 份</span>' +
+        '<span class="chip">分区校验码 ' + shortHash(hashes.shards[sid]) + '</span></div>' +
+        '<div class="controls">' +
+        '<button type="button" data-act="spawn" data-shard="' + sid + '">＋ 生成一只鼠</button>' +
+        '<button type="button" data-act="food" data-shard="' + sid + '">＋ 撒 5 份存粮</button>' +
+        '</div>';
+      if (pawns.length === 0) {
+        html += '<div class="empty">这个分区还没有鼠，点上面的按钮放一只。</div>';
+      }
+      pawns.forEach(function (p) {
+        var n = p.needs || {};
+        var a = cd.actor(p.id);
+        var cardTxt = '刚干完，下回合再抽';
+        if (a && a.cardId) {
+          var c = cd.card(a.cardId);
+          var remain = Math.max(0, a.busyUntil - k.state.time);
+          cardTxt = (c ? c.label : a.cardId) + ' · 还剩 ' + remain.toFixed(1) + ' 秒';
+        }
+        html += '<div class="pawn">' +
+          '<div class="pawn-head"><b>' + escapeHtml(p.name || '鼠') + '</b><span class="pid">#' + p.id + '</span>' +
+          '<span class="card">' + escapeHtml(cardTxt) + '</span></div>' +
+          needRow('food', '饱食', n.food || 0) +
+          needRow('rest', '精力', n.rest || 0) +
+          needRow('mood', '心情', n.mood || 0) +
+          needRow('san', '精神', n.san || 0) +
+          '</div>';
+      });
+      html += '</section>';
+    });
+    el('shards').innerHTML = html;
+  }
+
+  el('wsurl').textContent = wsUrl;
+  el('shards').addEventListener('click', function (ev) {
+    var t = ev.target;
+    if (!t || !t.getAttribute) return;
+    var act = t.getAttribute('data-act');
+    if (!act) return;
+    var sid = t.getAttribute('data-shard');
+    if (act === 'spawn') {
+      spawnSeq++;
+      send('spawnPawn', { name: '鼠' + sid + spawnSeq }, sid);
+    } else if (act === 'food') {
+      send('addFood', { n: 5 }, sid);
+    }
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>

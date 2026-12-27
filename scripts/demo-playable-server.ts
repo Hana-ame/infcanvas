@@ -1,0 +1,101 @@
+/**
+ * scripts/demo-playable-server.ts —— 本地单权威「可玩」服务器（真 WebSocket + 静态页 + needs 玩法）。
+ *
+ * 结构（跑在本机一个 Node 进程里 → 单权威）：
+ *   - 权威服务器：Sequencer（WebSocket，src/server/sequencer.ts），后端用 workerShards：
+ *     分区 A / B 各跑在自己的 worker 线程里（每分区一个 Kernel；shard-core 用 tickAsync 驱动 → needs 的
+ *     parallelForEach 衰减系统能跑）。服务器只定序 / 路由 / 广播，命令白名单 spawnPawn / addFood。
+ *   - 静态页：一个小 HTTP 服务 serve scripts/demo-playable-page.html（把 ws 地址 + 需求参数注入页面）。
+ *   - 浏览器页面用原生 WebSocket 连上：收全量快照 → Cluster.fromSnapshot 起本地副本 → 每帧重放命令 + tickAsync(dt)
+ *     → compareHashes 与服务器对账（和 SequencerClient 同一套逻辑，只是跑在浏览器里）。
+ *
+ * 跑：npx tsx scripts/demo-playable-server.ts [--http 8787] [--ws 8788] [--tickMs 250]
+ * 打开：http://localhost:8787/
+ */
+import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import type { NeedsOptions } from '../src/gameplays/needs';
+import { Sequencer } from '../src/server/sequencer';
+
+const SHARDS = ['A', 'B'] as const;
+const SEED = 42;
+const DT = 1;
+
+/** 演示用的加速参数（默认衰减是 0.15/s 太慢看不出变化）：饱食/精力各 0.9/s、心情 0.3/s、精神 0.18/s */
+const PLAY_OPTS: NeedsOptions = {
+  foodDecay: 0.9,
+  restDecay: 0.9,
+  moodDecay: 0.3,
+  sanDecay: 0.18,
+  eatFoodGain: 40,
+  eatMoodGain: 2,
+  sleepRestWild: 3,
+  initialNeeds: { food: 55, rest: 55, mood: 60, san: 70 },
+  initialFood: 8,
+};
+
+function arg(name: string, fallback: number): number {
+  const i = process.argv.indexOf('--' + name);
+  if (i >= 0 && process.argv[i + 1]) {
+    const n = Number(process.argv[i + 1]);
+    if (Number.isFinite(n)) return n;
+  }
+  return fallback;
+}
+
+async function main(): Promise<void> {
+  const httpPort = arg('http', 8787);
+  const wsPort = arg('ws', 0);
+  const tickMs = arg('tickMs', 250);
+
+  const modulesEntry = fileURLToPath(new URL('../src/gameplays/needs/worker-entry.ts', import.meta.url));
+  const seq = await Sequencer.start({
+    seed: SEED,
+    dt: DT,
+    tickMs,
+    autoTick: true,
+    port: wsPort,
+    allowCommands: ['spawnPawn', 'addFood'],
+    workerShards: SHARDS.map((id) => ({ id, modulesEntry, modulesConfig: { needs: PLAY_OPTS } })),
+  });
+
+  const pagePath = fileURLToPath(new URL('./demo-playable-page.html', import.meta.url));
+  const html = readFileSync(pagePath, 'utf8');
+
+  const http = createServer((req, res) => {
+    const hostname = (req.headers.host ?? 'localhost').split(':')[0] || 'localhost';
+    const cfg = {
+      wsUrl: `ws://${hostname}:${seq.port}`,
+      seed: SEED,
+      dt: DT,
+      shardIds: [...SHARDS],
+      needs: PLAY_OPTS,
+    };
+    const body = html.replace('/*__PLAY_CONFIG__*/null', JSON.stringify(cfg));
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(body);
+  });
+  await new Promise<void>((resolve, reject) => {
+    http.once('error', reject);
+    http.listen(httpPort, '127.0.0.1', () => resolve());
+  });
+
+  console.log(`[playable] 页面：http://localhost:${httpPort}/`);
+  console.log(
+    `[playable] 权威服务器 WS：${seq.url}（分区 ${SHARDS.join('/')} 各一个 worker 线程 · dt=${DT}s · 每 ${tickMs}ms 一回合 · 命令白名单 spawnPawn/addFood）`,
+  );
+
+  const shutdown = async (): Promise<void> => {
+    await seq.stop();
+    await new Promise<void>((resolve) => http.close(() => resolve()));
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

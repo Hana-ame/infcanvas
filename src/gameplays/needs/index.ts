@@ -237,12 +237,16 @@ export function createNeedsModule(opts: NeedsOptions = {}): GameplayModule {
         },
       });
 
-      // ---- 命令：spawnPawn（给服务器 / Sequencer 的 TickCommand 用：target 某 shard，type='spawnPawn'） ----
+      // ---- 命令：spawnPawn / addFood（给服务器 / Sequencer 的 TickCommand 用：target 某 shard） ----
       k.onCommand('spawnPawn', (kk, args) => {
         spawnPawn({
           name: typeof args.name === 'string' ? args.name : undefined,
           needs: args.needs && typeof args.needs === 'object' ? (args.needs as Partial<NeedsValues>) : undefined,
         });
+      });
+      k.onCommand('addFood', (_kk, args) => {
+        const n = Number(args.n);
+        if (Number.isFinite(n)) stock.food += n;
       });
 
       // ---- API ----

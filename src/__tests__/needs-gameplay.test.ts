@@ -271,4 +271,12 @@ describe('gameplays/needs —— 进程内多 shard Cluster（单权威）', () 
     expect(c2.stateHash()).toBe(c.stateHash());
     expect(c2.snapshot()).toEqual(c.snapshot());
   }, 30000);
+
+  it('命令 addFood：target 哪个 shard 就给哪个分区的库存加粮（服务器白名单命令）', async () => {
+    const c = Cluster.create({ seed: 12, shards: [{ id: 'A', modules: mk() }, { id: 'B', modules: mk() }] });
+    c.submit({ tick: 0, seq: 1, target: 'A', type: 'addFood', args: { n: 7 } });
+    await c.tickAsync(0.5);
+    expect(getNeeds(c.kernel('A')).food()).toBe(7);
+    expect(getNeeds(c.kernel('B')).food()).toBe(0);
+  });
 });

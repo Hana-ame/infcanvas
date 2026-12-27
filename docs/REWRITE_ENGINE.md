@@ -417,3 +417,20 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 **文件**：新增 `src/gameplays/needs/index.ts`、`src/gameplays/needs/worker-entry.ts`（worker/modulesEntry 入口：`[createCardDrawModule(), createNeedsModule(cfg?.needs)]`）、`src/__tests__/needs-gameplay.test.ts`（10 用例）；改 `src/gameplays/card-draw/index.ts`（`finish` + `'finished'`）。
 
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **76 files / 723 passed**（新增 needs 10 例；needs-gameplay 10、card-draw 12、engine-core 9 单跑全绿）。用例点名：衰减数值 / clamp 0 / 同步 tick 抛 tickAsync / batch 划分 / 权重乘数阈值（含探针卡 gather·social·fight）/ 无库存 eat 进不了候选 / eat 即时卡 finish 后重抽 / sleep 睡饱即醒 / 两次独立跑 hash 全等 / 快照续跑 ≡ 直跑 / NodeParallelExecutor 与内联 stateHash·snapshot 全等 / Cluster 命令 spawnPawn + handoff 保留 needs 与抽卡账本 + 快照续跑一致。
+
+### 6.13 本地单权威「可玩全栈」：真 WebSocket 后端 + 浏览器前端逐帧对账（2026-12-27 追加，fork 线）
+
+**目的**：把「可跑后端」和「可跑前端」真正接起来 —— 单权威（本机一个 Node 进程）WebSocket 服务器 + 浏览器页面（原生 `WebSocket`，不是 Node 的 `SequencerClient`），页面里跑本地副本逐帧对账。
+
+**文件**：
+- `scripts/demo-playable-server.ts`：一个 Node 进程起两样东西 ① `Sequencer`（单权威 WebSocket，后端 `workerShards`：分区 A/B 各一个 worker 线程；`shard-core` 用 `tickAsync` 驱动，所以 needs 的并行衰减系统能跑；`dt=1`、每 250ms 一回合、`allowCommands: ['spawnPawn','addFood']`；演示用加速 NeedsOptions：foodDecay/restDecay 0.9/s、mood 0.3、san 0.18，初始 `{55,55,60,70}`，库存 8）② 一个小 HTTP 服务 serve 页面并把 `wsUrl / seed / dt / shardIds / needs 参数` 注入 `window.__PLAY__`（页面里是 `/*__PLAY_CONFIG__*/null` 占位，服务端每次请求替换）。
+- `scripts/demo-playable-page.html`（单文件，内嵌 esbuild 打的 IIFE `V4` 包：engine + card-draw + needs，约 49KB 脚本）：`new WebSocket(wsUrl)` → 收 `snapshot` → `V4.Cluster.fromSnapshot(snapshot, specs)` 建本地副本（`createCardDrawModule()` + `createNeedsModule(cfg.needs)`，与 `needs/worker-entry.ts` 同构）→ 每个 `frame` 按序 `replica.submit(...frame.commands)` → `await replica.tickAsync(frame.dt)`（浏览器里 `parallelForEach` 内联跑）→ `V4.compareHashes(replica.hashes(), frame.hashes)` → 顶部徽标「✓ 最近一帧一致（已核对 N 帧）」/「✗ 不一致」；渲染每只鼠的四条需求条、当前卡 + 剩余秒数、分区存粮、分区校验码；按钮发 `{t:'cmd', type:'spawnPawn'|'addFood', target}`，`ack` 显示「第几回合 · 第几条」；断线 1.5s 自动重连（新快照重建副本）。
+- `src/gameplays/needs/index.ts`：加命令 `addFood`（`args.n` 加到该 shard 的库存 slice；`spawnPawn` 已有）；`needs-gameplay.test.ts` 加 1 例（target A 加 7 → A=7、B=0）。
+
+**验证**：
+- `npx tsc --noEmit` 0 错；`npx vitest run` → **76 files / 724 passed**（needs 11 例）。
+- 端到端（真服务器 + jsdom 跑真页面、真 `WebSocket`）：`npx tsx scripts/demo-playable-server.ts --http 18877 --ws 18878` → 页面连上 `ws://127.0.0.1:18878` → 快照回合 27 → 帧对账 ✓ → 点「＋撒 5 份存粮」存粮 8→13（ack：「第 27 回合 · 第 1 条」）→ 点「＋生成一只鼠」出现 `鼠A1 #1 闲逛 · 还剩 3.0 秒`（饱食 54 / 精力 54 / 心情 60 / 精神 70）→ 6 秒观察：卡在 闲逛 / 睡觉 / 吃东西即时卡（显示「刚干完，下回合再抽」）之间切换，数值逐帧变化（54,54,60,70 → 51,51,61,69 …），全程 27 帧逐帧对账 ✓ → `E2E OK`。
+- Windows 宿主 → WSL：`http://localhost:18877/` 200（注入 `ws://localhost:18878`），.NET `ClientWebSocket` 连 `ws://localhost:18878` 收到 snapshot JSON（localhost 转发两端口都通）。
+- 未改 `src/server/**`、`src/engine/**`（另一 fork 的分布式服务器文件零改动）。
+
+**注意 / 已知限制**：进程内 `Cluster.tick()` 是同步的，装 needs（async parallel 系统）会抛「请用 tickAsync」→ 所以本地服务器用 `workerShards` 后端（`shard-core` 的 step 本来就是 `await k.tickAsync`）；纯单线程 `shards` 后端若要挂 needs，需让 Sequencer 的 authority tick 走 `Cluster.tickAsync`（留待合并）。页面刷新即重拿最新快照。
