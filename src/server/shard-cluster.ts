@@ -51,6 +51,8 @@ export abstract class ShardedCluster {
   private readonly commandLog: TickCommand[] = [];
   private readonly shardHashes: Record<string, string> = {};
   private _tick = 0;
+  /** 状态代际：tick / handoff / restore 都递增，用于让并发期间的 snapshot 作废 */
+  private stateEpoch = 0;
   private nextHandoffSeq = -1_000_000_000;
   /** tick 步进失败后的隔离错误：非 null 时拒绝 tick/submit/handoff，直到 restore(snapshot) 恢复 */
   private _fault: Error | null = null;
@@ -117,6 +119,7 @@ export abstract class ShardedCluster {
     this.assertHealthy();
     if (!(dt > 0) || !Number.isFinite(dt)) throw new Error(`tick dt 必须是正的有限数：${dt}`);
     const T = this._tick;
+    this.stateEpoch++;
     try {
       // 0) phase 0：执行本 tick 到期的保留 handoff 命令（离线重放 / 副本侧用；权威侧 handoff() 已立即执行）
       const dueHandoffs = this.queue.filter((c) => c.type === HANDOFF_COMMAND && c.tick <= T);
@@ -206,6 +209,7 @@ export abstract class ShardedCluster {
       }
       // 5) barrier
       this._tick = T + 1;
+      this.stateEpoch++;
     } catch (err) {
       // 任何阶段抛错（含 phase 0/1/2 的参数/路由错误）都隔离整个集群：状态可能已半改，禁止继续 tick 或导出快照
       const e = err instanceof Error ? err : new Error(String(err));
@@ -236,6 +240,7 @@ export abstract class ShardedCluster {
       type: HANDOFF_COMMAND,
       args: { from, to, eid },
     });
+    this.stateEpoch++;
   }
 
   /**
@@ -275,6 +280,7 @@ export abstract class ShardedCluster {
       if (cmd.type === HANDOFF_COMMAND) this.nextHandoffSeq = Math.max(this.nextHandoffSeq, cmd.seq + 1);
     }
     this._fault = null;
+    this.stateEpoch++;
   }
 
   hashes(): ClusterHashes {
@@ -295,6 +301,7 @@ export abstract class ShardedCluster {
   async snapshot(): Promise<ClusterSnapshot> {
     this.assertHealthy();
     const startTick = this._tick;
+    const startEpoch = this.stateEpoch;
     const shards: Record<string, KernelState> = {};
     const pending: Record<string, InMessage[]> = {};
     for (const id of this.shardIds) {
@@ -303,9 +310,9 @@ export abstract class ShardedCluster {
     }
     // 取快照期间若被并发操作打成隔离态，不能把半路结果当完整快照交出去
     this.assertHealthy();
-    // 若期间有并发 tick 成功推进，各 shard 的快照可能落在不同 tick 上，快照作废
-    if (this._tick !== startTick) {
-      throw new Error(`快照期间集群已推进（tick ${startTick} → ${this._tick}），快照作废`);
+    // 若期间有并发 tick / handoff / restore 成功（stateEpoch 变化），各 shard 的快照可能不是同一时刻，快照作废
+    if (this._tick !== startTick || this.stateEpoch !== startEpoch) {
+      throw new Error(`快照期间集群状态已变化（tick ${startTick} → ${this._tick}），快照作废`);
     }
     return { seed: this.seed, tick: this._tick, shards, pending, commandLog: clone(this.commandLog) };
   }

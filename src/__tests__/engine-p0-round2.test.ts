@@ -8,7 +8,7 @@
  *  - 客户端伪造保留命令 $handoff 一律拒绝（不受 allowCommands 是否配置影响）
  *  - Sequencer.restore 重置广播游标 + 上行 seq + 向在线客户端重推快照（通过 Cluster.restore）
  *  - SequencerClient 快照与在途 frameChain 串行（旧帧不会写回新快照之后）；close 立刻拒绝等待中的 waitForFrame/NextFrame
- *  - WorkerCluster 走 Sequencer.handoff（带模块状态），在线/新连接快照全部一致
+ *  - WorkerCluster 走 Sequencer.handoff，在线/新连接快照全部一致
  *  - RemoteCluster：RPC 调用超时；分片进程被杀 → 隔离，同端口重启后 restore 自动重连 loadState 恢复
  */
 import { createServer as netServer, type AddressInfo, type Socket } from 'node:net';

@@ -557,6 +557,7 @@ export class SequencerClient {
 
   /** 发一条上行命令并等权威 ack（返回权威分配的 (tick, seq)）；被拒绝 → reject(错误原因) */
   send(type: string, args?: Record<string, unknown>, target?: string): Promise<{ tick: number; seq: number }> {
+    if (this.closed) return Promise.reject(new Error('连接已关闭'));
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       const timer = setTimeout(() => {
@@ -573,7 +574,13 @@ export class SequencerClient {
           reject(e);
         },
       });
-      this.ws.send(JSON.stringify({ t: 'cmd', id, type, args, target }));
+      try {
+        this.ws.send(JSON.stringify({ t: 'cmd', id, type, args, target }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.acks.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
