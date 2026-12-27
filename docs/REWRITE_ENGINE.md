@@ -578,3 +578,21 @@ Sequencer.start({ seed, remoteShards: dist.handles.map(h => ({ id: h.id, host: h
 **仍未处理（第二梯队，P2 非阻断）**：`WorkerCluster` 启动 ready 超时与 `SequencerOptions.timeoutMs` 透传、`shard-server` 鉴权失败不断开/未鉴权前 64MB 行缓冲、`isLoopbackHost` 三处复用统一、热路径 `stateHash`/JSON 深拷贝性能（structuredClone/脏标记）、`commandLog` 压缩/定期 checkpoint、TLS/mTLS。
 
 **验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **82 files / 774 passed**（纯引擎分支，新增 4 例）。
+
+### 6.20 第二梯队 P2 收口：启动超时 / 鉴权断开与缓冲 / loopback 统一 / 流式哈希（2026-12-27 追加）
+
+| 项 | 修法 | 落点 |
+|---|---|---|
+| `WorkerCluster` 启动 ready 超时 | 新增独立 `readyTimeoutMs`（缺省 10000，与 RPC `timeoutMs` 分开，避免 RPC 设很短时误杀正常启动）；超时置 dead、reject ready/全部等待者并 terminate worker。`SequencerOptions.timeoutMs` 透传给 Worker/Remote 作为 RPC 超时，`SequencerOptions.readyTimeoutMs` 透传给 WorkerCluster 作为启动超时 | `src/server/cluster-worker.ts`、`src/server/sequencer.ts` |
+| `spawnShardProcess` 启动无超时 | 等子进程 stdout `ready` 增加 `timeoutMs`（缺省 10000）；超时 reject 并 SIGKILL 子进程；`spawnShardProcesses` 透传同一 `timeoutMs` 给子进程与 RemoteCluster | `src/server/shard-process.ts` |
+| `shard-server` 鉴权失败不断开 | 错 Token / 未鉴权请求回 `{ok:false,error}` 后 `socket.end()` 主动断开，匿名连接不能继续试探 | `src/server/shard-server.ts` |
+| 未鉴权前 64MB 行缓冲上限 | 导出 `MAX_UNAUTH_INPUT_CHARS = 64 KiB`；鉴权完成前无换行输入超过 64KiB 直接 `destroy`，鉴权通过后才放宽到 64MiB | `src/server/shard-server.ts` |
+| `isLoopbackHost` 三处不统一 | 统一移到 `auth.ts` 导出（trim + 小写 + 兼容 `[::1]`）；`shard-server` 再导出保持旧 import 兼容，`sequencer.ts` / `remote-cluster.ts` 全部复用同一实现 | `src/server/auth.ts`、`shard-server.ts`、`remote-cluster.ts`、`sequencer.ts` |
+| 热路径 `stateHash` 分配开销 | `engine/hash.ts` 新增流式 `CanonicalHasher`：遍历对象时直接逐字符喂双路 FNV，不再先拼整棵规范 JSON 大字符串；字符串加无转义快速路径；指纹与旧 `stableStringify → hash` 实现**逐位一致**（`engine-hash-equiv.test.ts` 用旧实现参照组对拍，含转义/emoji/稀疏数组/undefined 字段/特殊数值/真实 Kernel 状态）。`Sequencer.step()` 复用一次 `hashes()` 结果算 `hashValue(hashes)`，不再额外调 `authority.stateHash()` 把进程内 Cluster 的全部 shard 再哈希一遍 | `src/engine/hash.ts`、`src/server/sequencer.ts` |
+| JSON 深拷贝是否换 `structuredClone` | 实测本机 Node 22 对完整 state：`JSON.parse(JSON.stringify(state))` ≈ 1.0ms/次，`structuredClone(state)` ≈ 1.1–1.9ms/次（更慢）；且 snapshot 的 JSON 往返本身用于验证 state 纯 JSON。结论：**保留 JSON 往返，不换 structuredClone**，此条按实测结案 | — |
+
+**新增补测**：`engine-hardening.test.ts` 20 → 24 例（WorkerCluster 启动超时 + Sequencer readyTimeoutMs 透传；`spawnShardProcess` 启动超时 + 子进程被杀；shard-server 错 Token/未鉴权断开 + 未鉴权 64KiB 大包断开；`isLoopbackHost` 统一入口）；新增 `engine-hash-equiv.test.ts` 2 例（流式哈希 vs 旧实现逐位等价）；新增测试辅助 `helpers/hang-modules.ts`（顶层挂起模拟启动卡死）。
+
+**仍未处理（第二梯队剩余）**：`commandLog` 压缩/定期 checkpoint、TLS/mTLS（WS + Shard TCP，公网部署前必须）、可观测性收口（指标/日志）。
+
+**验证**：`npx tsc --noEmit` 0 错；`npx vitest run` → **83 files / 780 passed**（纯引擎分支）。

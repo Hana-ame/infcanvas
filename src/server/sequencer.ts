@@ -24,13 +24,14 @@ import {
   Cluster,
   compareHashes,
   HANDOFF_COMMAND,
+  hashValue,
   type ClusterHashes,
   type ClusterSnapshot,
   type KernelState,
   type ShardSpec,
   type TickCommand,
 } from '../engine';
-import { extractToken, timingSafeEqualStr } from './auth';
+import { extractToken, isLoopbackHost, timingSafeEqualStr } from './auth';
 import { WorkerCluster, type WorkerShardSpec } from './cluster-worker';
 import { RemoteCluster, type RemoteShardSpec } from './remote-cluster';
 
@@ -80,6 +81,10 @@ export interface SequencerOptions {
   authToken?: string;
   /** 显式允许 remoteShards 非回环地址无 Token 连接（缺省 fail-closed） */
   allowInsecureRemote?: boolean;
+  /** 后端单次 RPC 超时（毫秒，缺省 10000）；透传给 WorkerCluster / RemoteCluster */
+  timeoutMs?: number;
+  /** workerShards 启动 ready 超时（毫秒，缺省 10000）；与 RPC 超时分开，避免短 RPC 超时误杀启动 */
+  readyTimeoutMs?: number;
   /** 单条 WS 消息负载上限（字节），缺省 256 KiB */
   maxPayloadBytes?: number;
   /** 单连接发送缓冲上限（字节，ws.bufferedAmount），超限踢慢客户端，缺省 4 MiB */
@@ -165,16 +170,23 @@ export class Sequencer {
       throw new Error('Sequencer.start 需要且只能给 shards（进程内）/ workerShards（线程）/ remoteShards（独立进程）之一');
     }
     const host = opts.host ?? '127.0.0.1';
-    const loop = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+    const loop = isLoopbackHost(host);
     if (!loop && !(opts.authToken && opts.authToken.length > 0) && !opts.allowInsecureRemote) {
       throw new Error(`拒绝在非回环地址 ${host} 无 Token 启动 Sequencer（配置 authToken，或显式 allowInsecureRemote）`);
     }
     let authority: SequencerAuthority;
-    if (opts.workerShards) authority = await WorkerCluster.create({ seed: opts.seed, shards: opts.workerShards });
+    if (opts.workerShards)
+      authority = await WorkerCluster.create({
+        seed: opts.seed,
+        shards: opts.workerShards,
+        timeoutMs: opts.timeoutMs,
+        readyTimeoutMs: opts.readyTimeoutMs,
+      });
     else if (opts.remoteShards)
       authority = await RemoteCluster.create({
         seed: opts.seed,
         shards: opts.remoteShards,
+        timeoutMs: opts.timeoutMs,
         authToken: opts.authToken,
         allowInsecureRemote: opts.allowInsecureRemote,
       });
@@ -252,12 +264,15 @@ export class Sequencer {
       const all = this.authority.appliedCommands();
       const commands = clone(all.slice(this.broadcastCursor)) as TickCommand[];
       this.broadcastCursor = all.length;
+      // hashes() 已经包含 tick + 各 shard 指纹 + pending 哈希；stateHash 就是 hashValue(hashes)，
+      // 直接复用这一份结果，避免对进程内 Cluster 再算一遍全部 shard 的 stateHash（每 tick 双倍开销）
+      const hashes = this.authority.hashes();
       const frame: SequencerFrame = {
         tick,
         dt: this.dt,
         commands,
-        hashes: this.authority.hashes(),
-        hash: this.authority.stateHash(),
+        hashes,
+        hash: hashValue(hashes),
       };
       this.lastFrame.current = frame;
       const msg: ServerMsg = { t: 'frame', ...frame };

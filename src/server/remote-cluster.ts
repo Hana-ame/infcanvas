@@ -7,6 +7,7 @@
  * 本机演示/测试用 shard-process.ts 起进程；跨机部署：在目标机器单独跑 shard-server.ts，把 host 改成那台机器的地址。
  */
 import { connect as netConnect, type Socket } from 'node:net';
+import { isLoopbackHost } from './auth';
 import { ShardedCluster, type ShardCaller } from './shard-cluster';
 
 export interface RemoteShardSpec {
@@ -269,7 +270,7 @@ export class RemoteCluster extends ShardedCluster {
     const authToken = opts.authToken && opts.authToken.length > 0 ? opts.authToken : undefined;
     for (const spec of opts.shards) {
       const host = spec.host ?? '127.0.0.1';
-      const loop = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+      const loop = isLoopbackHost(host);
       if (!loop && !authToken && !opts.allowInsecureRemote) {
         throw new Error(`拒绝无 Token 连接非回环 shard ${host}:${spec.port}（配置 authToken，或显式 allowInsecureRemote）`);
       }

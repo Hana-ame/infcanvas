@@ -40,6 +40,16 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
 }
 
 /**
+ * 回环地址统一判定（Sequencer / RemoteCluster / shard-server 三处共用同一份）：
+ * 只认真本机回环字面量（127.0.0.1 / ::1 / localhost，兼容两侧空白与 [::1] 方括号写法）。
+ * 其余地址一律按远端处理 → 无 Token 时 fail-closed。
+ */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === '::1' || h === 'localhost';
+}
+
+/**
  * 从握手 URL 里取 ?token= 值（取不到返回 null）。
  * 接受相对路径（'/ws?token=x'）与绝对 URL（'ws://h:8080/?token=x'）——
  * ws 库给的是后者，但反向代理常给前者，两种都要吃得下。

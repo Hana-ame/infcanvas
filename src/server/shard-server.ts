@@ -9,8 +9,9 @@
  * 部署到别的机器：把那台机器的 IP 作为 host 启动本进程，主进程（RemoteCluster）用 host:port 连过来即可。
  */
 import { createServer, type AddressInfo, type Socket } from 'node:net';
-import { timingSafeEqualStr } from './auth';
+import { isLoopbackHost, timingSafeEqualStr } from './auth';
 import { createShardCore, type ShardCore, type ShardInit } from './shard-core';
+export { isLoopbackHost };
 
 export interface ShardServerConfig extends Omit<ShardInit, 'state' | 'extraInfo'> {
   host?: string;
@@ -22,13 +23,9 @@ export interface ShardServerConfig extends Omit<ShardInit, 'state' | 'extraInfo'
 }
 
 const MAX_INPUT_CHARS = 64 * 1024 * 1024;
+/** 未完成鉴权前允许缓存的最大输入字符数（防止匿名连接用无换行大包占满 64MB 内存） */
+export const MAX_UNAUTH_INPUT_CHARS = 64 * 1024;
 export const DEFAULT_MAX_WRITE_BYTES = 64 * 1024 * 1024;
-
-/** Unix 本地/回环地址判定：非回环默认要求 Token（fail-closed） */
-export function isLoopbackHost(host: string): boolean {
-  const h = host.trim().toLowerCase();
-  return h === '127.0.0.1' || h === '::1' || h === 'localhost';
-}
 
 export function writeReply(socket: Socket, msg: unknown, maxWriteBytes = DEFAULT_MAX_WRITE_BYTES): void {
   if (socket.destroyed || !socket.writable) return;
@@ -60,14 +57,25 @@ async function handleLine(
   }
   try {
     if (authToken) {
+      const rejectAndClose = (text: string): void => {
+        writeReply(socket, { rid: msg.rid, ok: false, error: text }, maxWriteBytes);
+        // 鉴权失败/未鉴权：回错误后主动断开，不让匿名连接继续占着连接试探
+        socket.end();
+      };
       if (msg.op === 'auth') {
         const provided = typeof msg.token === 'string' ? msg.token : '';
-        if (!timingSafeEqualStr(authToken, provided)) throw new Error('shard 鉴权失败');
+        if (!timingSafeEqualStr(authToken, provided)) {
+          rejectAndClose('shard 鉴权失败');
+          return;
+        }
         authed.add(socket);
         writeReply(socket, { rid: msg.rid, ok: true, result: { ok: true } }, maxWriteBytes);
         return;
       }
-      if (!authed.has(socket)) throw new Error('未鉴权：需先发送 auth');
+      if (!authed.has(socket)) {
+        rejectAndClose('未鉴权：需先发送 auth');
+        return;
+      }
     }
     const result = await core.handle(msg);
     writeReply(socket, { rid: msg.rid, ok: true, result }, maxWriteBytes);
@@ -95,7 +103,9 @@ async function main(): Promise<void> {
     let buf = '';
     socket.on('data', (chunk: string) => {
       buf += chunk;
-      if (buf.length > MAX_INPUT_CHARS) {
+      // 鉴权完成前用更小的缓冲上限（默认 64KiB）：匿名连接不能靠无换行大包先把 64MB 内存占住
+      const inputLimit = authToken && !authed.has(socket) ? MAX_UNAUTH_INPUT_CHARS : MAX_INPUT_CHARS;
+      if (buf.length > inputLimit) {
         // 防止无换行/超大包把主内存打爆：超限直接断开该连接
         socket.destroy();
         return;

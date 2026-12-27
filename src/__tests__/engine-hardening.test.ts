@@ -12,7 +12,7 @@
  *  - P1-4 WorkerCluster RPC 超时快速拒绝并隔离；Sequencer.restore 覆盖 workerShards 后端
  */
 import { createServer as httpCreateServer } from 'node:http';
-import { createServer as netServer, type AddressInfo } from 'node:net';
+import { connect as netConnect, createServer as netServer, type AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { WebSocket as WsClient, WebSocketServer as WsServer } from 'ws';
@@ -30,13 +30,15 @@ import { RpcShardClient, RemoteCluster } from '../server/remote-cluster';
 import { Sequencer, SequencerClient } from '../server/sequencer';
 import { ShardedCluster, type ShardCaller } from '../server/shard-cluster';
 import { createShardCore } from '../server/shard-core';
-import { writeReply } from '../server/shard-server';
+import { isLoopbackHost } from '../server/auth';
+import { MAX_UNAUTH_INPUT_CHARS, writeReply } from '../server/shard-server';
 import { spawnShardProcess, spawnShardProcesses, type ShardProcessHandle } from '../server/shard-process';
 import { createAsyncDemoModules } from './helpers/async-demo-modules';
 import { createDemoModules } from './helpers/demo-modules';
 
 const demoEntry = fileURLToPath(new URL('./helpers/demo-modules.ts', import.meta.url));
 const asyncEntry = fileURLToPath(new URL('./helpers/async-demo-modules.ts', import.meta.url));
+const hangEntry = fileURLToPath(new URL('./helpers/hang-modules.ts', import.meta.url));
 
 class MockCluster extends ShardedCluster {
   constructor(seed: number, clients: Map<string, ShardCaller>) {
@@ -803,4 +805,90 @@ describe('P1-4 WorkerCluster RPC 超时 + Sequencer.restore 覆盖 workerShards'
       await seq.stop();
     }
   }, 30000);
+});
+
+function rawTcpExchange(port: number, payload: string, waitMs = 2500): Promise<{ data: string; closed: boolean }> {
+  return new Promise((resolve, reject) => {
+    const socket = netConnect({ host: '127.0.0.1', port });
+    let data = '';
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('等待 shard-server 关闭连接超时'));
+    }, waitMs);
+    socket.setEncoding('utf8');
+    socket.on('connect', () => socket.write(payload));
+    socket.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    socket.on('close', () => {
+      clearTimeout(timer);
+      resolve({ data, closed: true });
+    });
+    socket.on('error', () => {});
+  });
+}
+
+describe('P2 第二梯队收口：启动 ready 超时 / 鉴权后断开与未鉴权缓冲上限 / loopback 统一', () => {
+  it('WorkerCluster 启动 ready 超时（与 RPC 超时分离）+ SequencerOptions.readyTimeoutMs 透传（模块永久挂起时不永挂）', async () => {
+    const t0 = Date.now();
+    await expect(
+      WorkerCluster.create({ seed: 318, readyTimeoutMs: 250, shards: [{ id: 'A', modulesEntry: hangEntry }] }),
+    ).rejects.toThrow(/启动超时（250ms）/);
+    expect(Date.now() - t0).toBeLessThan(2000);
+
+    const t1 = Date.now();
+    await expect(
+      Sequencer.start({
+        seed: 318,
+        dt: 0.5,
+        workerShards: [{ id: 'A', modulesEntry: hangEntry }],
+        readyTimeoutMs: 250,
+        autoTick: false,
+      }),
+    ).rejects.toThrow(/启动超时（250ms）/);
+    expect(Date.now() - t1).toBeLessThan(2000);
+  }, 10000);
+
+  it('spawnShardProcess 启动 ready 超时（子进程卡死时按 timeoutMs 杀掉并报错）', async () => {
+    const t0 = Date.now();
+    await expect(
+      spawnShardProcess({ shardId: 'A', seed: 319, modulesEntry: hangEntry, timeoutMs: 300 }),
+    ).rejects.toThrow(/启动超时（300ms）/);
+    expect(Date.now() - t0).toBeLessThan(2500);
+  }, 10000);
+
+  it('shard-server 开启 Token 后：错 Token 回错误并断开；未鉴权前大包缓冲上限 64KiB 直接断开', async () => {
+    const dist = await spawnShardProcesses({
+      seed: 320,
+      shards: [{ id: 'A', seed: 320, modulesEntry: demoEntry }],
+      authToken: 'secret-320',
+    });
+    try {
+      const port = dist.handles[0].port;
+      const badAuth = await rawTcpExchange(port, JSON.stringify({ rid: 1, op: 'auth', token: 'wrong' }) + '\n');
+      expect(badAuth.closed).toBe(true);
+      expect(badAuth.data).toMatch(/鉴权失败/);
+
+      // 未鉴权直接发 info：回未鉴权并断开
+      const unauth = await rawTcpExchange(port, JSON.stringify({ rid: 2, op: 'info' }) + '\n');
+      expect(unauth.closed).toBe(true);
+      expect(unauth.data).toMatch(/未鉴权/);
+
+      // 未鉴权前发一个无换行大包（超过 64KiB）：不等到 64MB 上限就断开
+      const bigBuf = await rawTcpExchange(port, 'x'.repeat(MAX_UNAUTH_INPUT_CHARS + 4096));
+      expect(bigBuf.closed).toBe(true);
+      expect(bigBuf.data).toBe('');
+    } finally {
+      await dist.stop();
+    }
+  }, 20000);
+
+  it('isLoopbackHost 统一入口：auth 导出与 shard-server 再导出同一函数，并兼容空白/大写/[::1]', () => {
+    expect(isLoopbackHost('127.0.0.1')).toBe(true);
+    expect(isLoopbackHost('  LOCALHOST  ')).toBe(true);
+    expect(isLoopbackHost('::1')).toBe(true);
+    expect(isLoopbackHost('[::1]')).toBe(true);
+    expect(isLoopbackHost('192.168.1.20')).toBe(false);
+    expect(isLoopbackHost('0.0.0.0')).toBe(false);
+  });
 });

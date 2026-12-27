@@ -23,6 +23,8 @@ export interface WorkerClusterOptions {
   shards: readonly WorkerShardSpec[];
   /** 单次 shard RPC 超时（毫秒，缺省 10000）；超时视为 worker 卡死：置 dead、拒绝全部等待者并 terminate */
   timeoutMs?: number;
+  /** 启动阶段等 worker 报 ready 的超时（毫秒，缺省 10000）；与 RPC 超时分开，避免 RPC 设很短时误杀正常启动 */
+  readyTimeoutMs?: number;
 }
 
 interface Waiter {
@@ -40,8 +42,13 @@ class ShardWorker implements ShardCaller {
   private dead: Error | null = null;
   private closing = false;
   private readyRejectFn: ((e: Error) => void) | null = null;
+  private readyTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(workerData: Record<string, unknown>, private readonly timeoutMs = 10000) {
+  constructor(
+    workerData: Record<string, unknown>,
+    private readonly timeoutMs = 10000,
+    private readonly readyTimeoutMs = 10000,
+  ) {
     this.worker = new Worker(new URL('./shard-worker.ts', import.meta.url), {
       workerData,
       execArgv: ['--import', 'tsx'],
@@ -53,13 +60,31 @@ class ShardWorker implements ShardCaller {
       readyReject = rej;
     });
     this.readyRejectFn = readyReject;
+    const clearReadyTimer = (): void => {
+      if (this.readyTimer) {
+        clearTimeout(this.readyTimer);
+        this.readyTimer = null;
+      }
+    };
+    // 启动阶段也要有超时：模块入口卡死 / worker 一直不发 ready 时不能把 create() 永久挂住
+    this.readyTimer = setTimeout(() => {
+      this.readyTimer = null;
+      const e = new Error(`shard worker 启动超时（${this.readyTimeoutMs}ms）`);
+      if (!this.dead) this.dead = e;
+      readyReject(e);
+      this.rejectAll(e);
+      void this.worker.terminate().catch(() => {});
+    }, this.readyTimeoutMs);
     this.worker.on('message', (msg: { ready?: boolean; error?: string; rid?: number; ok?: boolean; result?: unknown }) => {
       if (msg && msg.ready === true) {
+        clearReadyTimer();
         readyResolve();
         return;
       }
       if (msg && msg.ready === false) {
+        clearReadyTimer();
         const e = new Error(`shard worker 启动失败：${msg.error ?? '未知错误'}`);
+        if (!this.dead) this.dead = e;
         readyReject(e);
         this.rejectAll(e);
         return;
@@ -73,6 +98,10 @@ class ShardWorker implements ShardCaller {
       else w.reject(new Error(msg.error ?? 'shard worker 错误'));
     });
     this.worker.on('error', (err) => {
+      if (this.readyTimer) {
+        clearTimeout(this.readyTimer);
+        this.readyTimer = null;
+      }
       const e = err instanceof Error ? err : new Error(String(err));
       if (!this.dead) this.dead = e;
       readyReject(e);
@@ -81,6 +110,10 @@ class ShardWorker implements ShardCaller {
     // 只监听 error 不够（OOM / process.exit 不会触发 error）：监听 exit 并拒绝全部等待中的调用，
     // 避免 tick 的 Promise.allSettled 永久挂死。正常 close() 已先设 closing 并自己 reject 等待者。
     this.worker.on('exit', (code) => {
+      if (this.readyTimer) {
+        clearTimeout(this.readyTimer);
+        this.readyTimer = null;
+      }
       if (this.closing) return;
       const e = new Error(`shard worker 异常退出（code=${code}）`);
       // 保留 error 事件留下的更具体死因
@@ -136,6 +169,10 @@ class ShardWorker implements ShardCaller {
 
   async close(): Promise<void> {
     this.closing = true;
+    if (this.readyTimer) {
+      clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+    }
     if (!this.dead) this.dead = new Error('shard worker 已关闭');
     // 若 ready 还在等待（启动阶段被关闭），也要 settle，避免 create() /调用方永远挂起
     this.readyRejectFn?.(this.dead);
@@ -157,6 +194,7 @@ export class WorkerCluster extends ShardedCluster {
     const sorted = [...ids].sort();
     const clients = new Map<string, ShardCaller>();
     const timeoutMs = opts.timeoutMs ?? 10000;
+    const readyTimeoutMs = opts.readyTimeoutMs ?? 10000;
     for (const spec of opts.shards) {
       clients.set(
         spec.id,
@@ -170,6 +208,7 @@ export class WorkerCluster extends ShardedCluster {
             modulesConfig: spec.modulesConfig ?? null,
           },
           timeoutMs,
+          readyTimeoutMs,
         ),
       );
     }

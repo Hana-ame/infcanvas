@@ -48,6 +48,8 @@ export interface SpawnShardProcessOptions {
   authToken?: string;
   /** 显式允许非回环无 Token 明文监听（测试/隔离内网） */
   allowInsecureRemote?: boolean;
+  /** 等子进程报 ready 的超时（毫秒，缺省 10000）；超时会杀掉子进程并报错 */
+  timeoutMs?: number;
 }
 
 export interface ShardProcessHandle {
@@ -89,11 +91,17 @@ export async function spawnShardProcess(opts: SpawnShardProcessOptions): Promise
   const ready = await new Promise<{ port: number; pid: number }>((resolve, reject) => {
     let out = '';
     let settled = false;
+    const readyTimeoutMs = opts.timeoutMs ?? 10000;
+    let readyTimer: ReturnType<typeof setTimeout> | null = null;
     const fail = (e: Error): void => {
       if (settled) return;
       settled = true;
+      if (readyTimer) clearTimeout(readyTimer);
       reject(e);
     };
+    readyTimer = setTimeout(() => {
+      fail(new Error(`shard 进程启动超时（${readyTimeoutMs}ms）`));
+    }, readyTimeoutMs);
     child.stdout!.setEncoding('utf8');
     child.stdout!.on('data', (s: string) => {
       out += s;
@@ -107,6 +115,7 @@ export async function spawnShardProcess(opts: SpawnShardProcessOptions): Promise
           if (msg.ready === true && typeof msg.port === 'number') {
             if (settled) return;
             settled = true;
+            if (readyTimer) clearTimeout(readyTimer);
             resolve({ port: msg.port, pid: msg.pid ?? child.pid ?? 0 });
             return;
           }
@@ -151,6 +160,8 @@ export interface SpawnShardProcessesOptions {
   /** 一路传到各 shard 子进程环境变量与 RemoteCluster 客户端（首条 auth 自动握手） */
   authToken?: string;
   allowInsecureRemote?: boolean;
+  /** 子进程启动 ready 超时与 RemoteCluster RPC 超时（毫秒，缺省 10000） */
+  timeoutMs?: number;
 }
 
 export interface SpawnedShardProcesses {
@@ -183,12 +194,14 @@ export async function spawnShardProcesses(opts: SpawnShardProcessesOptions): Pro
           host: opts.host,
           authToken: opts.authToken,
           allowInsecureRemote: opts.allowInsecureRemote,
+          timeoutMs: opts.timeoutMs,
         }),
       );
     }
     cluster = await RemoteCluster.create({
       seed,
       shards: handles.map((h) => ({ id: h.id, host: h.host, port: h.port })),
+      timeoutMs: opts.timeoutMs,
       authToken: opts.authToken,
       allowInsecureRemote: opts.allowInsecureRemote,
     });
