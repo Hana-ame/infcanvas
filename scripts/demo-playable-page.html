@@ -53,6 +53,12 @@
   .td-map { display: block; width: 100%; height: auto; background: #0e1626; border: 1px solid #22304a; border-radius: 9px; cursor: crosshair; touch-action: manipulation; }
   .td-map text { font-family: inherit; user-select: none; pointer-events: none; }
   .td-hint { color: var(--muted); font-size: 12px; margin: 5px 0 0; }
+  .tt { background: var(--panel2); border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; margin-bottom: 10px; }
+  .tt-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .tt-head b { font-size: 14px; color: #60a5fa; }
+  .tt-map { display: block; width: 100%; max-width: 300px; height: auto; background: #0e1626; border: 1px solid #22304a; border-radius: 9px; cursor: pointer; touch-action: manipulation; }
+  .tt-map text { font-family: inherit; user-select: none; pointer-events: none; }
+  .tt-hint { color: var(--muted); font-size: 12px; margin: 5px 0 0; }
   .empty { color: var(--muted); font-size: 13px; padding: 14px 4px; }
   .pawn { background: var(--panel2); border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; margin-bottom: 10px; }
   .pawn-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
@@ -76,7 +82,7 @@
 <body>
 <header>
   <h1>infcanvas v4 · 本地单权威可玩演示</h1>
-  <p class="sub">服务器是真的：Node 里跑的 WebSocket 权威服务（单权威），分区 A/B 各在自己的线程里算；每个分区里同一套引擎叠了七个玩法插件——殖民地的老鼠会自己抽卡过日子（饿了想吃、困了想睡），旁边还独立跑着一局塔防（互不依赖）。这页是浏览器里的前端：收下服务器发来的全量快照起一份本地副本，把服务器每回合用过的命令重放一遍，算出自己的校验码跟服务器比对。</p>
+  <p class="sub">服务器是真的：Node 里跑的 WebSocket 权威服务（单权威），分区 A/B 各在自己的线程里算；每个分区里同一套引擎叠了八个玩法插件——殖民地的老鼠会自己抽卡过日子（饿了想吃、困了想睡），旁边还独立跑着一局塔防和一盘回合制战棋（互不依赖）。这页是浏览器里的前端：收下服务器发来的全量快照起一份本地副本，把服务器每回合用过的命令重放一遍，算出自己的校验码跟服务器比对。</p>
   <div class="statusbar">
     <span class="pill" id="conn">连接中…</span>
     <span class="muted" id="wsurl"></span>
@@ -134,6 +140,7 @@ var V4 = (() => {
     STOCK_FOOD: () => STOCK_FOOD,
     STOCK_WOOD: () => STOCK_WOOD,
     TOWER_DEFENSE_MODULE_ID: () => TOWER_DEFENSE_MODULE_ID,
+    TURN_TACTICS_MODULE_ID: () => TURN_TACTICS_MODULE_ID,
     WORLD_MODULE_ID: () => WORLD_MODULE_ID,
     clamp100: () => clamp100,
     compareHashes: () => compareHashes,
@@ -144,6 +151,7 @@ var V4 = (() => {
     createPawnModule: () => createPawnModule,
     createStockpileModule: () => createStockpileModule,
     createTowerDefenseModule: () => createTowerDefenseModule,
+    createTurnTacticsModule: () => createTurnTacticsModule,
     createWorldModule: () => createWorldModule,
     deriveShardSeed: () => deriveShardSeed,
     entityRndStream: () => entityRndStream,
@@ -152,6 +160,7 @@ var V4 = (() => {
     getPawn: () => getPawn,
     getStockpile: () => getStockpile,
     getTowerDefense: () => getTowerDefense,
+    getTurnTactics: () => getTurnTactics,
     getWorld: () => getWorld,
     hashValue: () => hashValue,
     needsDecayTask: () => needsDecayTask,
@@ -1907,6 +1916,239 @@ var V4 = (() => {
       }
     };
   }
+
+  // src/gameplays/turn-tactics/index.ts
+  var TURN_TACTICS_MODULE_ID = "turn-tactics";
+  var DEFAULTS4 = {
+    size: 6,
+    playerHp: 12,
+    playerAtk: 4,
+    playerMove: 2,
+    playerRange: 2,
+    enemyHp: 5,
+    enemyAtk: 2,
+    enemyMove: 1,
+    enemyRange: 1
+  };
+  var TEAM_PLAYER = "player";
+  var TEAM_ENEMY = "enemy";
+  function getTurnTactics(k) {
+    return k.api(TURN_TACTICS_MODULE_ID);
+  }
+  function createTurnTacticsModule(opts = {}) {
+    const cfg = { ...DEFAULTS4, ...opts };
+    const size = Math.max(3, Math.floor(cfg.size));
+    return {
+      id: TURN_TACTICS_MODULE_ID,
+      setup(k) {
+        const state = k.slice(TURN_TACTICS_MODULE_ID, () => ({
+          round: 1,
+          turn: "player",
+          winner: null
+        }));
+        function inBounds(x, y) {
+          return Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0 && x < size && y < size;
+        }
+        function playerHero() {
+          const list = k.entities("ttUnit").filter((u) => u.team === TEAM_PLAYER);
+          list.sort((a, b) => a.id - b.id);
+          return list[0];
+        }
+        function enemyUnits() {
+          const list = k.entities("ttUnit").filter((u) => u.team === TEAM_ENEMY);
+          list.sort((a, b) => a.id - b.id);
+          return list;
+        }
+        function occupiedByOther(x, y, selfId) {
+          for (const u of k.entities("ttUnit")) {
+            if (u.id === selfId) continue;
+            if (Number(u.x) === x && Number(u.y) === y) return true;
+          }
+          return false;
+        }
+        function spawnUnit(team, x, y, hp, atk, move2, range) {
+          return k.spawn("ttUnit", {
+            team,
+            x,
+            y,
+            hp,
+            maxHp: hp,
+            atk,
+            move: move2,
+            range
+          });
+        }
+        function reset() {
+          for (const u of [...k.entities("ttUnit")]) k.despawn(u.id);
+          state.round = 1;
+          state.turn = "player";
+          state.winner = null;
+          spawnUnit(TEAM_PLAYER, 0, 0, cfg.playerHp, cfg.playerAtk, cfg.playerMove, cfg.playerRange);
+          spawnUnit(TEAM_ENEMY, size - 1, size - 1, cfg.enemyHp, cfg.enemyAtk, cfg.enemyMove, cfg.enemyRange);
+          spawnUnit(TEAM_ENEMY, size - 1, 0, cfg.enemyHp, cfg.enemyAtk, cfg.enemyMove, cfg.enemyRange);
+        }
+        if (k.entities("ttUnit").length === 0) reset();
+        function dist(ax, ay, bx, by) {
+          return Math.abs(ax - bx) + Math.abs(ay - by);
+        }
+        function reachable(unitId) {
+          const u = k.entity(unitId);
+          if (!u || u.kind !== "ttUnit" || u.team !== TEAM_PLAYER) return [];
+          const startX = Number(u.x);
+          const startY = Number(u.y);
+          const maxSteps = Number(u.move);
+          const seen = /* @__PURE__ */ new Set([startX + "," + startY]);
+          const out = [];
+          let frontier = [[startX, startY, 0]];
+          const dirs = [
+            [0, -1],
+            [0, 1],
+            [-1, 0],
+            [1, 0]
+          ];
+          while (frontier.length > 0) {
+            const next = [];
+            for (const [x, y, d] of frontier) {
+              for (const [dx, dy] of dirs) {
+                const nx = x + dx;
+                const ny = y + dy;
+                if (d >= maxSteps || !inBounds(nx, ny)) continue;
+                const key = nx + "," + ny;
+                if (seen.has(key)) continue;
+                if (occupiedByOther(nx, ny, unitId)) continue;
+                seen.add(key);
+                out.push({ x: nx, y: ny });
+                next.push([nx, ny, d + 1]);
+              }
+            }
+            frontier = next;
+          }
+          out.sort((a, b) => a.y - b.y || a.x - b.x);
+          return out;
+        }
+        function finishPlayerAction() {
+          if (enemyUnits().length === 0) {
+            state.turn = "over";
+            state.winner = "player";
+            return;
+          }
+          state.turn = TEAM_ENEMY;
+        }
+        function move(unitId, x, y) {
+          if (state.turn !== TEAM_PLAYER) return false;
+          const u = k.entity(unitId);
+          if (!u || u.kind !== "ttUnit" || u.team !== TEAM_PLAYER) return false;
+          if (!inBounds(x, y)) return false;
+          if (occupiedByOther(x, y, unitId)) return false;
+          const d = dist(Number(u.x), Number(u.y), x, y);
+          if (d <= 0 || d > Number(u.move)) return false;
+          u.x = x;
+          u.y = y;
+          finishPlayerAction();
+          return true;
+        }
+        function attack(unitId, targetId) {
+          if (state.turn !== TEAM_PLAYER) return false;
+          const u = k.entity(unitId);
+          const target = k.entity(targetId);
+          if (!u || !target || u.kind !== "ttUnit" || target.kind !== "ttUnit") return false;
+          if (u.team !== TEAM_PLAYER || target.team !== TEAM_ENEMY) return false;
+          const d = dist(Number(u.x), Number(u.y), Number(target.x), Number(target.y));
+          if (d > Number(u.range)) return false;
+          const hp = Number(target.hp) - Number(u.atk);
+          target.hp = hp;
+          if (hp <= 0) k.despawn(target.id);
+          finishPlayerAction();
+          return true;
+        }
+        function endTurn() {
+          if (state.turn !== TEAM_PLAYER) return false;
+          finishPlayerAction();
+          return true;
+        }
+        const enemySys = {
+          id: "turn-tactics.enemy.sys",
+          update(kk) {
+            if (state.turn !== TEAM_ENEMY) return;
+            const hero = playerHero();
+            if (!hero) {
+              state.turn = "over";
+              state.winner = TEAM_ENEMY;
+              return;
+            }
+            const enemies = enemyUnits();
+            for (const e of enemies) {
+              const h = playerHero();
+              if (!h) {
+                state.turn = "over";
+                state.winner = TEAM_ENEMY;
+                return;
+              }
+              let ex = Number(e.x);
+              let ey = Number(e.y);
+              const hx = Number(h.x);
+              const hy = Number(h.y);
+              const range = Number(e.range);
+              let steps = Number(e.move);
+              while (steps-- > 0 && dist(ex, ey, hx, hy) > range) {
+                const candidates = [];
+                for (const [dx, dy] of [[0, -1], [0, 1], [-1, 0], [1, 0]]) {
+                  const nx = ex + dx;
+                  const ny = ey + dy;
+                  if (!inBounds(nx, ny)) continue;
+                  if (occupiedByOther(nx, ny, e.id)) continue;
+                  candidates.push({ x: nx, y: ny, d: dist(nx, ny, hx, hy), dy: ny - ey });
+                }
+                candidates.sort((a, b) => a.d - b.d || a.dy - b.dy || a.x - b.x || a.y - b.y);
+                if (candidates.length === 0) break;
+                if (candidates[0].d >= dist(ex, ey, hx, hy)) break;
+                ex = candidates[0].x;
+                ey = candidates[0].y;
+              }
+              e.x = ex;
+              e.y = ey;
+              if (dist(ex, ey, hx, hy) <= range) {
+                const hp = Number(h.hp) - Number(e.atk);
+                h.hp = hp;
+                if (hp <= 0) {
+                  kk.despawn(h.id);
+                  state.turn = "over";
+                  state.winner = TEAM_ENEMY;
+                  return;
+                }
+              }
+            }
+            state.round += 1;
+            state.turn = TEAM_PLAYER;
+          }
+        };
+        k.addSystem(enemySys);
+        k.onCommand("ttMove", (_kk, args) => {
+          move(Number(args.unitId), Number(args.x), Number(args.y));
+        });
+        k.onCommand("ttAttack", (_kk, args) => {
+          attack(Number(args.unitId), Number(args.targetId));
+        });
+        k.onCommand("ttEndTurn", () => {
+          endTurn();
+        });
+        k.onCommand("ttReset", () => {
+          reset();
+        });
+        const api = {
+          state: () => ({ ...state }),
+          units: () => k.entities("ttUnit"),
+          hero: () => playerHero(),
+          reachable,
+          move,
+          attack,
+          endTurn,
+          reset
+        };
+        k.provide(TURN_TACTICS_MODULE_ID, api);
+      }
+    };
+  }
   return __toCommonJS(tmp_entry_exports);
 })();
 </script>
@@ -1923,6 +2165,9 @@ var V4 = (() => {
   var tdCfg = cfg.towerDefense || {};
   var tdBaseX = typeof tdCfg.baseX === 'number' ? tdCfg.baseX : 12;
   var tdCost = typeof tdCfg.towerCost === 'number' ? tdCfg.towerCost : 10;
+  var ttCfg = cfg.turnTactics || {};
+  var ttSize = typeof ttCfg.size === 'number' && ttCfg.size >= 3 ? Math.floor(ttCfg.size) : 6;
+  var TT_CELL = 44;
   var TD_SLOTS = [[5, 2], [5, -2], [8, 2], [8, -2], [3, 2], [3, -2]];
   var checks = 0;
   var lastCheck = null;
@@ -1951,6 +2196,7 @@ var V4 = (() => {
           V4.createNeedsModule(cfg.needs || {}),
           V4.createGatheringModule(cfg.gathering || {}),
           V4.createTowerDefenseModule(tdCfg),
+          V4.createTurnTacticsModule(ttCfg),
         ],
       };
     });
@@ -2076,6 +2322,49 @@ var V4 = (() => {
     return { html: h, state: st };
   }
 
+  function renderTurnTactics(k, sid) {
+    var tt = V4.getTurnTactics(k);
+    var st = tt.state();
+    var units = tt.units();
+    var hero = tt.hero();
+    var reach = hero && st.turn === 'player' ? tt.reachable(hero.id) : [];
+    var enemyCount = 0;
+    units.forEach(function (u) { if (u.team === 'enemy') enemyCount++; });
+    var hpTxt = hero ? ('勇者生命 ' + hero.hp + '/' + hero.maxHp) : '勇者已阵亡';
+    var turnTxt = st.turn === 'player' ? '轮到你走' : st.turn === 'enemy' ? '敌方行动中…' : (st.winner === 'player' ? '你赢了' : '你输了');
+    var h = '<div class="tt"><div class="tt-head"><b>回合制战棋（独立玩法插件）</b>' +
+      '<span class="chip">第 ' + st.round + ' 回合</span>' +
+      '<span class="chip">' + turnTxt + '</span>' +
+      '<span class="chip">' + hpTxt + '</span>' +
+      '<span class="chip">敌人 ' + enemyCount + ' 只</span></div>';
+    var w = ttSize * TT_CELL;
+    h += '<svg class="tt-map" data-tt-shard="' + sid + '" viewBox="0 0 ' + w + ' ' + w + '" role="img" aria-label="回合制战棋棋盘">';
+    h += '<rect x="0" y="0" width="' + w + '" height="' + w + '" fill="#0e1626"/>';
+    for (var cy = 0; cy < ttSize; cy++) {
+      for (var cx = 0; cx < ttSize; cx++) {
+        var fill = (cx + cy) % 2 === 0 ? '#101b2e' : '#0d1626';
+        h += '<rect x="' + (cx * TT_CELL) + '" y="' + (cy * TT_CELL) + '" width="' + TT_CELL + '" height="' + TT_CELL + '" fill="' + fill + '" stroke="#1c2940" stroke-width="1"/>';
+      }
+    }
+    reach.forEach(function (p) {
+      h += '<circle cx="' + (p.x * TT_CELL + TT_CELL / 2) + '" cy="' + (p.y * TT_CELL + TT_CELL / 2) + '" r="5" fill="rgba(96,165,250,0.45)"/>';
+    });
+    units.forEach(function (u) {
+      var ux = Number(u.x) * TT_CELL + TT_CELL / 2;
+      var uy = Number(u.y) * TT_CELL + TT_CELL / 2;
+      var isHero = u.team === 'player';
+      h += '<circle cx="' + ux + '" cy="' + uy + '" r="' + (TT_CELL * 0.34) + '" fill="' + (isHero ? '#60a5fa' : '#f87171') + '" stroke="' + (isHero ? '#1d4ed8' : '#7f1d1d') + '" stroke-width="2"/>' +
+        '<text x="' + ux + '" y="' + (uy + 4) + '" fill="' + (isHero ? '#0b111c' : '#fff') + '" font-size="12" font-weight="700" text-anchor="middle">' + (isHero ? '勇' : '敌') + '</text>' +
+        '<text x="' + ux + '" y="' + (uy + 24) + '" fill="#cbd5e1" font-size="10" text-anchor="middle">' + u.hp + '/' + u.maxHp + '</text>';
+    });
+    if (st.turn === 'over') {
+      h += '<rect x="0" y="0" width="' + w + '" height="' + w + '" fill="rgba(11,17,28,0.72)"/>' +
+        '<text x="' + (w / 2) + '" y="' + (w / 2) + '" fill="' + (st.winner === 'player' ? '#34d399' : '#f87171') + '" font-size="18" font-weight="700" text-anchor="middle">' + (st.winner === 'player' ? '你赢了 · 点「重开战棋」再来' : '你输了 · 点「重开战棋」再来') + '</text>';
+    }
+    h += '</svg><p class="tt-hint">点发光的空格让勇者走过去（每回合走 2 格），点红色敌人攻击（射程 2）；每次行动后敌方自动走一轮。或者按「结束回合」跳过这步。</p></div>';
+    return { html: h, state: st };
+  }
+
   function render() {
     if (!replica) return;
     el('tick').textContent = '回合 ' + replica.currentTick;
@@ -2098,6 +2387,8 @@ var V4 = (() => {
       var pawns = k.entities('pawn');
       var tdView = renderTowerDefense(k, sid);
       var canPlaceTower = !tdView.state.over && tdView.state.gold >= tdCost;
+      var ttView = renderTurnTactics(k, sid);
+      var canEndTurn = ttView.state.turn === 'player';
       html += '<section class="shard">' +
         '<div class="shard-head"><h2>分区 ' + sid + '</h2>' +
         '<span class="chip">存粮 ' + Math.round(nd.food()) + ' 份</span>' +
@@ -2107,8 +2398,11 @@ var V4 = (() => {
         '<button type="button" data-act="food" data-shard="' + sid + '">＋ 撒 5 份存粮</button>' +
         '<button type="button" data-act="td" data-shard="' + sid + '"' + (canPlaceTower ? '' : ' disabled') + '>＋ 造一座塔（' + tdCost + ' 金币）</button>' +
         '<button type="button" class="ghost" data-act="td-reset" data-shard="' + sid + '">↻ 重开塔防</button>' +
+        '<button type="button" class="ghost" data-act="tt-end" data-shard="' + sid + '"' + (canEndTurn ? '' : ' disabled') + '>⏭ 结束回合</button>' +
+        '<button type="button" class="ghost" data-act="tt-reset" data-shard="' + sid + '">↻ 重开战棋</button>' +
         '</div>';
       html += tdView.html;
+      html += ttView.html;
       var feats = V4.getWorld(k).features();
       if (feats.length) {
         html += '<div class="empty">资源点：' + feats.map(function (f) {
@@ -2148,6 +2442,35 @@ var V4 = (() => {
   el('shards').addEventListener('click', function (ev) {
     var t = ev.target;
     if (!t || !t.getAttribute) return;
+    var ttSvg = t.closest ? t.closest('svg[data-tt-shard]') : null;
+    if (ttSvg) {
+      var tsid = ttSvg.getAttribute('data-tt-shard');
+      var kk = replica && replica.kernel(tsid);
+      if (!kk) return;
+      var trect = ttSvg.getBoundingClientRect();
+      if (!(trect.width > 0 && trect.height > 0)) return;
+      var tpx = (ev.clientX - trect.left) / trect.width * (ttSize * TT_CELL);
+      var tpy = (ev.clientY - trect.top) / trect.height * (ttSize * TT_CELL);
+      var tx = Math.floor(tpx / TT_CELL);
+      var ty = Math.floor(tpy / TT_CELL);
+      if (tx < 0 || ty < 0 || tx >= ttSize || ty >= ttSize) return;
+      var ttApi = V4.getTurnTactics(kk);
+      var stt = ttApi.state();
+      var heroU = ttApi.hero();
+      if (stt.turn !== 'player' || !heroU) return;
+      var unitsNow = ttApi.units();
+      var foe = null;
+      var occupied = false;
+      unitsNow.forEach(function (u) {
+        if (Number(u.x) === tx && Number(u.y) === ty) {
+          occupied = true;
+          if (u.team === 'enemy') foe = u;
+        }
+      });
+      if (foe) send('ttAttack', { unitId: heroU.id, targetId: foe.id }, tsid);
+      else if (!occupied) send('ttMove', { unitId: heroU.id, x: tx, y: ty }, tsid);
+      return;
+    }
     var tdSvg = t.closest ? t.closest('svg[data-td-shard]') : null;
     if (tdSvg) {
       var sid = tdSvg.getAttribute('data-td-shard');
@@ -2181,6 +2504,10 @@ var V4 = (() => {
       send('tdPlaceTower', { x: slot[0] + ring * 0.5, y: slot[1] }, shardId);
     } else if (act === 'td-reset') {
       send('tdReset', {}, shardId);
+    } else if (act === 'tt-end') {
+      send('ttEndTurn', {}, shardId);
+    } else if (act === 'tt-reset') {
+      send('ttReset', {}, shardId);
     }
   });
 

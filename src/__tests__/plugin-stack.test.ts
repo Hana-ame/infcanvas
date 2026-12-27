@@ -4,7 +4,7 @@
  * 钉住：
  *  - 引擎插件原语：onSpawn（只 k.spawn 触发，按 kind）、extend/extensions（命名投稿桶）、
  *    onSignal/signal（命名信号，多订阅者按注册序、返回各自结果）、tryApi（可选 API，不抛错）
- *  - 六个玩法模块（card-draw / pawn / stockpile / world / needs / gathering）requires 全为空
+ *  - 八个玩法模块（card-draw / pawn / stockpile / world / needs / gathering / tower-defense / turn-tactics）requires 全为空
  *  - 每个插件都能单独挂在一个空引擎上跑（不要求别的玩法在场）
  *  - 任意子集 / 乱序堆叠都能装配并推进：提供方缺失时消费方降级而不是抛错
  *    （needs 没 stockpile → 没粮可吃；gathering 没 stockpile → 采了不入库；world/needs 没 pawn 插件 → 直接 k.spawn('pawn') 也补默认字段）
@@ -18,6 +18,7 @@ import { createNeedsModule, getNeeds, type NeedsValues } from '../gameplays/need
 import { createPawnModule, getPawn } from '../gameplays/pawn';
 import { createStockpileModule, getStockpile } from '../gameplays/stockpile';
 import { createTowerDefenseModule, getTowerDefense } from '../gameplays/tower-defense';
+import { createTurnTacticsModule, getTurnTactics } from '../gameplays/turn-tactics';
 import { createWorldModule, getWorld } from '../gameplays/world';
 
 describe('engine 插件原语', () => {
@@ -69,7 +70,7 @@ describe('engine 插件原语', () => {
   });
 });
 
-describe('七个玩法插件（含非 RimWorld 流派塔防）：requires 为空、可单独挂、可乱序叠', () => {
+describe('八个玩法插件（含非 RimWorld 流派塔防、回合制战棋）：requires 为空、可单独挂、可乱序叠', () => {
   const factories: Array<[string, () => GameplayModule]> = [
     ['card-draw', () => createCardDrawModule()],
     ['pawn', () => createPawnModule()],
@@ -78,6 +79,7 @@ describe('七个玩法插件（含非 RimWorld 流派塔防）：requires 为空
     ['needs', () => createNeedsModule()],
     ['gathering', () => createGatheringModule()],
     ['tower-defense', () => createTowerDefenseModule()],
+    ['turn-tactics', () => createTurnTacticsModule()],
   ];
 
   it('每个玩法模块都不断言 requires 别的玩法（requires 为空）', () => {
@@ -125,6 +127,14 @@ describe('七个玩法插件（含非 RimWorld 流派塔防）：requires 为空
     kTd.tick(1);
     expect(getTowerDefense(kTd).state().wave).toBe(1);
     expect(getTowerDefense(kTd).enemies().length).toBeGreaterThan(0);
+
+    // turn-tactics 单独（回合制战棋，又一种非 RimWorld 流派）：摆好棋盘，不依赖任何别的插件
+    const kTt = Kernel.create({ seed: 1, modules: [createTurnTacticsModule()] });
+    expect(getTurnTactics(kTt).state()).toMatchObject({ round: 1, turn: 'player', winner: null });
+    expect(getTurnTactics(kTt).units()).toHaveLength(3);
+    expect(getTurnTactics(kTt).hero()?.team).toBe('player');
+    kTt.tick(1);
+    expect(getTurnTactics(kTt).state().turn).toBe('player'); // 玩家没行动，回合不自己走
   });
 
   it('任意子集 / 乱序堆叠都能装配推进（提供方缺失时消费方降级不抛错）', async () => {
@@ -189,10 +199,11 @@ describe('七个玩法插件（含非 RimWorld 流派塔防）：requires 为空
     await k4.tickAsync(1);
     expect(k4.extensions(CARD_POINT.cards)).toHaveLength(2);
 
-    // 5) 殖民地六件套 + 非 RimWorld 流派塔防同一台引擎里叠着跑：互不干扰、都能推进
+    // 5) 殖民地六件套 + 两种非 RimWorld 流派（塔防 + 回合制战棋）同一台引擎里叠着跑：互不干扰、都能推进
     const k5 = order([
       createCardDrawModule(),
       createTowerDefenseModule({ firstWaveDelay: 1, waveInterval: 100 }),
+      createTurnTacticsModule(),
       createPawnModule(),
       createNeedsModule(),
       createStockpileModule(),
@@ -204,6 +215,8 @@ describe('七个玩法插件（含非 RimWorld 流派塔防）：requires 为空
     expect(getCardDraw(k5).actor(p5.id)).toBeDefined(); // 殖民地棋子照常抽卡
     expect(getTowerDefense(k5).state().wave).toBe(1); // 塔防照常开波
     expect(getTowerDefense(k5).enemies().length).toBeGreaterThan(0);
+    expect(getTurnTactics(k5).state()).toMatchObject({ round: 1, turn: 'player', winner: null }); // 战棋照常摆盘
+    expect(getTurnTactics(k5).units()).toHaveLength(3);
   });
 
   it('finishCard 契约助手：card-draw 挂了就结束当前卡，没挂 = 无操作', async () => {

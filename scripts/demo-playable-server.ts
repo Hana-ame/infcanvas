@@ -5,9 +5,9 @@
  *   - 权威服务器：Sequencer（WebSocket，src/server/sequencer.ts），后端用 workerShards：
  *     分区 A / B 各跑在自己的 worker 线程里（每分区一个 Kernel；shard-core 用 tickAsync 驱动 → needs 的
  *     parallelForEach 衰减系统能跑）。
- *     每分区挂七件套：card-draw + pawn + stockpile + world + needs + gathering + tower-defense（worker-entry.ts 同构）。
+ *     每分区挂八件套：card-draw + pawn + stockpile + world + needs + gathering + tower-defense + turn-tactics（worker-entry.ts 同构）。
  *     开局每个分区撒几丛浆果/几棵树（world.initialFeatures）→ 鼠会自己走过去采果、砍树、吃东西；
- *     同时独立跑一局塔防（同一引擎、互不依赖）。白名单 spawnPawn / addFood / tdPlaceTower / tdReset。
+ *     同时独立跑一局塔防和一局回合制战棋（同一引擎、互不依赖）。白名单 spawnPawn / addFood / tdPlaceTower / tdReset / ttMove / ttAttack / ttEndTurn / ttReset。
  *   - 静态页：一个小 HTTP 服务 serve scripts/demo-playable-page.html（把 ws 地址 + 各模块参数注入页面）。
  *   - 浏览器页面用原生 WebSocket 连上：收全量快照 → Cluster.fromSnapshot 起本地副本 → 每帧重放命令 + tickAsync(dt)
  *     → compareHashes 与服务器对账（和 SequencerClient 同一套逻辑，只是跑在浏览器里）。
@@ -61,6 +61,17 @@ const PLAY_CONFIG: PlayConfig = {
     lives: 15,
     gold: 30,
   },
+  turnTactics: {
+    size: 6,
+    playerHp: 12,
+    playerAtk: 4,
+    playerMove: 2,
+    playerRange: 2,
+    enemyHp: 5,
+    enemyAtk: 2,
+    enemyMove: 1,
+    enemyRange: 1,
+  },
 };
 
 function arg(name: string, fallback: number): number {
@@ -84,7 +95,7 @@ async function main(): Promise<void> {
     tickMs,
     autoTick: true,
     port: wsPort,
-    allowCommands: ['spawnPawn', 'addFood', 'tdPlaceTower', 'tdReset'],
+    allowCommands: ['spawnPawn', 'addFood', 'tdPlaceTower', 'tdReset', 'ttMove', 'ttAttack', 'ttEndTurn', 'ttReset'],
     workerShards: SHARDS.map((id) => ({ id, modulesEntry, modulesConfig: PLAY_CONFIG })),
   });
 
@@ -111,7 +122,7 @@ async function main(): Promise<void> {
 
   console.log(`[playable] 页面：http://localhost:${httpPort}/`);
   console.log(
-    `[playable] 权威服务器 WS：${seq.url}（分区 ${SHARDS.join('/')} 各一个 worker 线程 · dt=${DT}s · 每 ${tickMs}ms 一回合 · 命令白名单 spawnPawn/addFood/tdPlaceTower/tdReset）`,
+    `[playable] 权威服务器 WS：${seq.url}（分区 ${SHARDS.join('/')} 各一个 worker 线程 · dt=${DT}s · 每 ${tickMs}ms 一回合 · 命令白名单 spawnPawn/addFood/tdPlaceTower/tdReset/ttMove/ttAttack/ttEndTurn/ttReset）`,
   );
 
   const shutdown = async (): Promise<void> => {

@@ -24,6 +24,7 @@ const entry = [
   "export * from './src/gameplays/needs';",
   "export * from './src/gameplays/gathering';",
   "export * from './src/gameplays/tower-defense';",
+  "export * from './src/gameplays/turn-tactics';",
 ].join('\n');
 
 const result = await build({

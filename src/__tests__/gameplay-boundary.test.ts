@@ -7,7 +7,7 @@
  *  - 不摸旧 src/sim、src/mods、src/server、src/client、src/shared，也不直接 import node 内置模块。
  *  - 唯一的例外：needs/worker-entry.ts 是 worker/演示的「装配入口」（组合根，负责列出挂哪些插件），
  *    允许 import 各玩法；contracts.ts 是公共契约薄层，只许 import 引擎。
- *  - 扫描非空跑：至少扫到 card-draw / pawn / stockpile / world / needs / gathering / tower-defense 七个玩法目录 + contracts.ts。
+ *  - 扫描非空跑：至少扫到 card-draw / pawn / stockpile / world / needs / gathering / tower-defense / turn-tactics 八个玩法目录 + contracts.ts。
  */
 import { describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -49,11 +49,11 @@ function inside(target: string, dir: string): boolean {
 describe('边界：src/gameplays/** 插件只 import 引擎 / 公共契约 / 自己', () => {
   const files = walk(GAMEPLAYS);
 
-  it('扫描非空跑：至少扫到七个玩法目录 + contracts.ts', () => {
-    expect(files.length).toBeGreaterThanOrEqual(9);
+  it('扫描非空跑：至少扫到八个玩法目录 + contracts.ts', () => {
+    expect(files.length).toBeGreaterThanOrEqual(10);
     const dirs = new Set(files.map((f) => relative(GAMEPLAYS, f).split(/[\\/]/)[0]));
     expect([...dirs]).toEqual(
-      expect.arrayContaining(['card-draw', 'pawn', 'stockpile', 'world', 'needs', 'gathering', 'tower-defense', 'contracts.ts']),
+      expect.arrayContaining(['card-draw', 'pawn', 'stockpile', 'world', 'needs', 'gathering', 'tower-defense', 'turn-tactics', 'contracts.ts']),
     );
   });
 
