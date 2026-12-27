@@ -21,11 +21,14 @@ export interface WorkerShardSpec {
 export interface WorkerClusterOptions {
   seed: number;
   shards: readonly WorkerShardSpec[];
+  /** 单次 shard RPC 超时（毫秒，缺省 10000）；超时视为 worker 卡死：置 dead、拒绝全部等待者并 terminate */
+  timeoutMs?: number;
 }
 
 interface Waiter {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 /** 单个 shard worker 的请求-响应句柄（rid 配对） */
@@ -38,7 +41,7 @@ class ShardWorker implements ShardCaller {
   private closing = false;
   private readyRejectFn: ((e: Error) => void) | null = null;
 
-  constructor(workerData: Record<string, unknown>) {
+  constructor(workerData: Record<string, unknown>, private readonly timeoutMs = 10000) {
     this.worker = new Worker(new URL('./shard-worker.ts', import.meta.url), {
       workerData,
       execArgv: ['--import', 'tsx'],
@@ -65,6 +68,7 @@ class ShardWorker implements ShardCaller {
       const w = this.waiters.get(msg.rid);
       if (!w) return;
       this.waiters.delete(msg.rid);
+      clearTimeout(w.timer);
       if (msg.ok) w.resolve(msg.result);
       else w.reject(new Error(msg.error ?? 'shard worker 错误'));
     });
@@ -87,7 +91,10 @@ class ShardWorker implements ShardCaller {
   }
 
   private rejectAll(e: Error): void {
-    for (const w of this.waiters.values()) w.reject(e);
+    for (const w of this.waiters.values()) {
+      clearTimeout(w.timer);
+      w.reject(e);
+    }
     this.waiters.clear();
   }
 
@@ -95,10 +102,32 @@ class ShardWorker implements ShardCaller {
     if (this.dead) return Promise.reject(this.dead);
     return new Promise<T>((resolve, reject) => {
       const rid = this.nextRid++;
-      this.waiters.set(rid, { resolve: resolve as (v: unknown) => void, reject });
+      const timer = setTimeout(() => {
+        if (!this.waiters.has(rid)) return;
+        this.waiters.delete(rid);
+        const e = new Error(`shard worker RPC 超时（${this.timeoutMs}ms）：op=${op}`);
+        if (!this.dead) this.dead = e;
+        this.readyRejectFn?.(e);
+        this.rejectAll(e);
+        reject(e);
+        // 卡死的 worker 线程无法再安全复用：直接终止，后续 call() 立刻以 dead 拒绝
+        void this.worker.terminate().catch(() => {});
+      }, this.timeoutMs);
+      this.waiters.set(rid, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          (resolve as (v: unknown) => void)(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+        timer,
+      });
       try {
         this.worker.postMessage({ rid, op, ...payload });
       } catch (err) {
+        clearTimeout(timer);
         this.waiters.delete(rid);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -127,17 +156,21 @@ export class WorkerCluster extends ShardedCluster {
     if (new Set(ids).size !== ids.length) throw new Error(`shard id 重复：${ids.join(', ')}`);
     const sorted = [...ids].sort();
     const clients = new Map<string, ShardCaller>();
+    const timeoutMs = opts.timeoutMs ?? 10000;
     for (const spec of opts.shards) {
       clients.set(
         spec.id,
-        new ShardWorker({
-          shardId: spec.id,
-          seed: spec.seed ?? deriveShardSeed(seed, spec.id),
-          // 与进程内 Cluster 同一条 id 段规则：rank = shardIds（字典序）里的序号 → idBase = 1 + rank × ID_STRIDE
-          nextIdBase: 1 + sorted.indexOf(spec.id) * ID_STRIDE,
-          modulesEntry: spec.modulesEntry,
-          modulesConfig: spec.modulesConfig ?? null,
-        }),
+        new ShardWorker(
+          {
+            shardId: spec.id,
+            seed: spec.seed ?? deriveShardSeed(seed, spec.id),
+            // 与进程内 Cluster 同一条 id 段规则：rank = shardIds（字典序）里的序号 → idBase = 1 + rank × ID_STRIDE
+            nextIdBase: 1 + sorted.indexOf(spec.id) * ID_STRIDE,
+            modulesEntry: spec.modulesEntry,
+            modulesConfig: spec.modulesConfig ?? null,
+          },
+          timeoutMs,
+        ),
       );
     }
     try {

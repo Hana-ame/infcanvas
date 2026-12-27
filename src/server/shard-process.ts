@@ -44,6 +44,10 @@ export interface SpawnShardProcessOptions {
   host?: string;
   /** 监听端口，缺省 0（系统分配空闲端口；进程重启恢复测试可指定原端口） */
   port?: number;
+  /** Shard 共享 Token（经环境变量 SHARD_AUTH_TOKEN 传子进程，不走 argv JSON） */
+  authToken?: string;
+  /** 显式允许非回环无 Token 明文监听（测试/隔离内网） */
+  allowInsecureRemote?: boolean;
 }
 
 export interface ShardProcessHandle {
@@ -65,11 +69,16 @@ export async function spawnShardProcess(opts: SpawnShardProcessOptions): Promise
     modulesConfig: opts.modulesConfig ?? null,
     host,
     port: opts.port ?? 0,
+    ...(opts.allowInsecureRemote ? { allowInsecureRemote: true } : {}),
   };
   const entry = fileURLToPath(new URL('./shard-server.ts', import.meta.url));
+  const env = { ...process.env };
+  if (opts.authToken && opts.authToken.length > 0) env.SHARD_AUTH_TOKEN = opts.authToken;
+  else delete env.SHARD_AUTH_TOKEN; // 不隐式继承父进程 Token，避免子进程配置与客户端不一致
   const child = spawn(process.execPath, ['--import', tsxImportSpecifier(), entry, JSON.stringify(cfg)], {
     cwd: process.cwd(),
     stdio: ['ignore', 'pipe', 'pipe'],
+    env,
   });
   let stderr = '';
   child.stderr?.setEncoding('utf8');
@@ -139,6 +148,9 @@ export interface SpawnShardProcessesOptions {
   seed: number;
   shards: readonly LocalShardSpec[];
   host?: string;
+  /** 一路传到各 shard 子进程环境变量与 RemoteCluster 客户端（首条 auth 自动握手） */
+  authToken?: string;
+  allowInsecureRemote?: boolean;
 }
 
 export interface SpawnedShardProcesses {
@@ -169,12 +181,16 @@ export async function spawnShardProcesses(opts: SpawnShardProcessesOptions): Pro
           modulesEntry: spec.modulesEntry,
           modulesConfig: spec.modulesConfig,
           host: opts.host,
+          authToken: opts.authToken,
+          allowInsecureRemote: opts.allowInsecureRemote,
         }),
       );
     }
     cluster = await RemoteCluster.create({
       seed,
       shards: handles.map((h) => ({ id: h.id, host: h.host, port: h.port })),
+      authToken: opts.authToken,
+      allowInsecureRemote: opts.allowInsecureRemote,
     });
     const readyCluster = cluster;
     return {

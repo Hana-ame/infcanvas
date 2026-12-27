@@ -127,7 +127,7 @@ describe('第三轮复审回归：restore 完整性、假死重连、建连关�
     await Promise.resolve();
     await c.tick(0.5);
     releaseSnapshots();
-    await expect(snapP).rejects.toThrow(/快照期间集群已推进/);
+    await expect(snapP).rejects.toThrow(/快照期间集群状态已变化/);
     expect(c.fault).toBeNull();
     expect(c.currentTick).toBe(1);
   });
@@ -206,6 +206,8 @@ describe('第三轮复审回归：restore 完整性、假死重连、建连关�
       await Promise.resolve();
       expect(got.sort()).toEqual(['frame:连接已关闭', 'next:连接已关闭']);
       await Promise.all([p1, p2]);
+      // 关闭后 send 立刻拒绝，不等 ack 超时，也不会调用底层 ws.send
+      await expect(c.send('spawn', { name: 'late' }, 'A')).rejects.toThrow(/连接已关闭/);
     } finally {
       await seq.stop();
     }

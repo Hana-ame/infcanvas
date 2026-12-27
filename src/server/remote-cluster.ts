@@ -21,6 +21,10 @@ export interface RemoteClusterOptions {
   shards: readonly RemoteShardSpec[];
   /** 单次 TCP RPC 超时（毫秒，含建连/发送/等待回复），缺省 10000 */
   timeoutMs?: number;
+  /** 与各 shard-server 的 SHARD_AUTH_TOKEN 一致的共享 Token；跨机/非回环必须配置（除非 allowInsecureRemote） */
+  authToken?: string;
+  /** 显式允许非回环地址无 Token 明文连接（仅隔离内网/测试；缺省 fail-closed） */
+  allowInsecureRemote?: boolean;
 }
 
 const MAX_REPLY_BUF_CHARS = 64 * 1024 * 1024;
@@ -53,10 +57,18 @@ export class RpcShardClient implements ShardCaller {
     private readonly host: string,
     private readonly port: number,
     private readonly timeoutMs: number,
+    private readonly authToken?: string,
+    private readonly maxReplyBufChars = MAX_REPLY_BUF_CHARS,
   ) {}
 
-  static async connect(host: string, port: number, timeoutMs = 10000): Promise<RpcShardClient> {
-    const c = new RpcShardClient(host, port, timeoutMs);
+  static async connect(
+    host: string,
+    port: number,
+    timeoutMs = 10000,
+    authToken?: string,
+    maxReplyBufChars = MAX_REPLY_BUF_CHARS,
+  ): Promise<RpcShardClient> {
+    const c = new RpcShardClient(host, port, timeoutMs, authToken, maxReplyBufChars);
     await c.ensureSocket();
     return c;
   }
@@ -84,6 +96,11 @@ export class RpcShardClient implements ShardCaller {
         clearTimeout(timer);
         this.connecting = null;
         if (this.pendingSocket === socket) this.pendingSocket = null;
+        if (this.socket === socket) {
+          this.socket = null;
+          this.connected = false;
+          this.buf = '';
+        }
         socket.destroy();
         reject(err);
       };
@@ -99,12 +116,10 @@ export class RpcShardClient implements ShardCaller {
           failConnect(new Error('shard server 连接已关闭'));
           return;
         }
-        settled = true;
-        clearTimeout(timer);
-        this.connecting = null;
         if (this.pendingSocket === socket) this.pendingSocket = null;
         this.socket = socket;
-        this.connected = true;
+        // 注意：connected 必须等 auth 往返成功（finishConnect）后才置 true，
+        // 否则 auth 在途时并发 ensureSocket() 会提前放行并把未鉴权请求发出去
         this.buf = '';
         socket.setEncoding('utf8');
         socket.on('data', (chunk: string) => {
@@ -113,7 +128,26 @@ export class RpcShardClient implements ShardCaller {
         });
         socket.on('close', () => this.dropSocket(socket, new Error('shard server 连接已关闭')));
         socket.on('error', (err) => this.dropSocket(socket, err instanceof Error ? err : new Error(String(err))));
-        resolve();
+        const finishConnect = (): void => {
+          if (settled) return;
+          if (this.closed) {
+            failConnect(new Error('shard server 连接已关闭'));
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          this.connecting = null;
+          this.connected = true;
+          resolve();
+        };
+        if (this.authToken) {
+          // 启用 Token 后：建连完成先做 auth 往返，成功才 resolve（断线重连同样自动重鉴权）
+          this.sendRequest(socket, 'auth', { token: this.authToken })
+            .then(() => finishConnect())
+            .catch((err: unknown) => failConnect(err instanceof Error ? err : new Error(String(err))));
+        } else {
+          finishConnect();
+        }
       });
     });
     this.connecting = attempt;
@@ -122,7 +156,7 @@ export class RpcShardClient implements ShardCaller {
 
   private onData(chunk: string): void {
     this.buf += chunk;
-    if (this.buf.length > MAX_REPLY_BUF_CHARS) {
+    if (this.buf.length > this.maxReplyBufChars) {
       const s = this.socket;
       if (s) this.dropSocket(s, new Error('shard server 回复缓冲超过上限'));
       return;
@@ -160,12 +194,12 @@ export class RpcShardClient implements ShardCaller {
     this.waiters.clear();
   }
 
-  async call<T>(op: string, payload: Record<string, unknown> = {}): Promise<T> {
-    if (this.closed) throw new Error('shard server 连接已关闭');
-    // 断连后按需重连同一 host:port（适用于对端进程重启后 restore(snapshot) 重建连接）
-    await this.ensureSocket();
-    const socket = this.socket;
-    if (!socket || !this.connected || socket.destroyed) throw new Error('shard server 未连接');
+  private sendRequest<T>(
+    socket: Socket,
+    op: string,
+    payload: Record<string, unknown>,
+    timeoutMs = this.timeoutMs,
+  ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const rid = this.nextRid++;
       const timer = setTimeout(() => {
@@ -177,7 +211,7 @@ export class RpcShardClient implements ShardCaller {
           this.waiters.delete(rid);
           reject(err);
         }
-      }, this.timeoutMs);
+      }, timeoutMs);
       this.waiters.set(rid, { resolve: resolve as (v: unknown) => void, reject, timer });
       try {
         socket.write(JSON.stringify({ rid, op, ...payload }) + '\n');
@@ -187,6 +221,15 @@ export class RpcShardClient implements ShardCaller {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  async call<T>(op: string, payload: Record<string, unknown> = {}): Promise<T> {
+    if (this.closed) throw new Error('shard server 连接已关闭');
+    // 断连后按需重连同一 host:port（适用于对端进程重启后 restore(snapshot) 重建连接）
+    await this.ensureSocket();
+    const socket = this.socket;
+    if (!socket || !this.connected || socket.destroyed) throw new Error('shard server 未连接');
+    return this.sendRequest<T>(socket, op, payload);
   }
 
   close(): Promise<void> {
@@ -223,10 +266,18 @@ export class RemoteCluster extends ShardedCluster {
     if (new Set(ids).size !== ids.length) throw new Error(`shard id 重复：${ids.join(', ')}`);
     const clients = new Map<string, ShardCaller>();
     const timeoutMs = opts.timeoutMs ?? 10000;
+    const authToken = opts.authToken && opts.authToken.length > 0 ? opts.authToken : undefined;
+    for (const spec of opts.shards) {
+      const host = spec.host ?? '127.0.0.1';
+      const loop = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+      if (!loop && !authToken && !opts.allowInsecureRemote) {
+        throw new Error(`拒绝无 Token 连接非回环 shard ${host}:${spec.port}（配置 authToken，或显式 allowInsecureRemote）`);
+      }
+    }
     try {
       for (const spec of opts.shards) {
         const host = spec.host ?? '127.0.0.1';
-        clients.set(spec.id, await RpcShardClient.connect(host, spec.port, timeoutMs));
+        clients.set(spec.id, await RpcShardClient.connect(host, spec.port, timeoutMs, authToken));
       }
       const cluster = new RemoteCluster(seed, clients);
       await cluster.initHashes();
