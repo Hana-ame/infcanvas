@@ -27,6 +27,27 @@ export type {
 } from './parallel';
 export { createKernelState, ID_STRIDE } from './state';
 export type { Entity, KernelState, LogEvent, InMessage, OutMessage } from './state';
+export { EcsWorld, ComponentTable, FieldColumn } from './ecs/world';
+export type {
+  ColumnStorage,
+  CommandRecord,
+  ComponentDef,
+  EcsCommandHandler,
+  EcsSystemDef,
+  FieldType,
+  ResourceDef,
+} from './ecs/world';
+export {
+  ByteReader,
+  ByteWriter,
+  FrameDecoder,
+  decodeValue,
+  encodeFrame,
+  encodeValue,
+  encodeValueFrame,
+  hashBytes,
+} from './ecs/codec';
+export type { BinaryFrame } from './ecs/codec';
 export { Cluster, HANDOFF_COMMAND, deriveShardSeed, compareHashes } from './cluster';
 export type {
   ShardSpec,
