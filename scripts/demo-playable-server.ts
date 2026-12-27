@@ -5,8 +5,9 @@
  *   - 权威服务器：Sequencer（WebSocket，src/server/sequencer.ts），后端用 workerShards：
  *     分区 A / B 各跑在自己的 worker 线程里（每分区一个 Kernel；shard-core 用 tickAsync 驱动 → needs 的
  *     parallelForEach 衰减系统能跑）。
- *     每分区挂六件套：card-draw + pawn + stockpile + world + needs + gathering（worker-entry.ts 同构）。
- *     开局每个分区撒几丛浆果/几棵树（world.initialFeatures）→ 鼠会自己走过去采果、砍树、吃东西。白名单 spawnPawn / addFood。
+ *     每分区挂七件套：card-draw + pawn + stockpile + world + needs + gathering + tower-defense（worker-entry.ts 同构）。
+ *     开局每个分区撒几丛浆果/几棵树（world.initialFeatures）→ 鼠会自己走过去采果、砍树、吃东西；
+ *     同时独立跑一局塔防（同一引擎、互不依赖）。白名单 spawnPawn / addFood / tdPlaceTower / tdReset。
  *   - 静态页：一个小 HTTP 服务 serve scripts/demo-playable-page.html（把 ws 地址 + 各模块参数注入页面）。
  *   - 浏览器页面用原生 WebSocket 连上：收全量快照 → Cluster.fromSnapshot 起本地副本 → 每帧重放命令 + tickAsync(dt)
  *     → compareHashes 与服务器对账（和 SequencerClient 同一套逻辑，只是跑在浏览器里）。
@@ -29,6 +30,7 @@ const DT = 1;
  *  - needs：默认衰减 0.15/s 太慢看不出变化 → 饱食/精力各 0.9/s、心情 0.3/s、精神 0.18/s；初始 55/55/60/70
  *  - stockpile：开局 8 份存粮
  *  - world：原点附近撒 2 丛浆果 + 2 棵树（都在 gathering 磁铁半径 10 内）
+ *  - towerDefense：演示节奏放慢（首波 1 秒、每 5 秒一波、敌人 8.6 秒走完全程），开局 30 金币够造 3 座塔
  */
 const PLAY_CONFIG: PlayConfig = {
   needs: {
@@ -51,6 +53,14 @@ const PLAY_CONFIG: PlayConfig = {
     ],
   },
   gathering: {},
+  towerDefense: {
+    firstWaveDelay: 8,
+    waveInterval: 20,
+    enemySpeed: 0.35,
+    enemyBaseCount: 1,
+    lives: 15,
+    gold: 30,
+  },
 };
 
 function arg(name: string, fallback: number): number {
@@ -74,7 +84,7 @@ async function main(): Promise<void> {
     tickMs,
     autoTick: true,
     port: wsPort,
-    allowCommands: ['spawnPawn', 'addFood'],
+    allowCommands: ['spawnPawn', 'addFood', 'tdPlaceTower', 'tdReset'],
     workerShards: SHARDS.map((id) => ({ id, modulesEntry, modulesConfig: PLAY_CONFIG })),
   });
 
@@ -101,7 +111,7 @@ async function main(): Promise<void> {
 
   console.log(`[playable] 页面：http://localhost:${httpPort}/`);
   console.log(
-    `[playable] 权威服务器 WS：${seq.url}（分区 ${SHARDS.join('/')} 各一个 worker 线程 · dt=${DT}s · 每 ${tickMs}ms 一回合 · 命令白名单 spawnPawn/addFood）`,
+    `[playable] 权威服务器 WS：${seq.url}（分区 ${SHARDS.join('/')} 各一个 worker 线程 · dt=${DT}s · 每 ${tickMs}ms 一回合 · 命令白名单 spawnPawn/addFood/tdPlaceTower/tdReset）`,
   );
 
   const shutdown = async (): Promise<void> => {

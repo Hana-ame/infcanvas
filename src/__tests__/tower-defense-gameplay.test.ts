@@ -119,6 +119,24 @@ describe('gameplays/tower-defense —— 塔防（非 RimWorld 流派插件）',
     expect(td.towers()).toHaveLength(1);
   });
 
+  it('命令 tdReset / API reset：清掉敌人和塔，状态复原并从当前时刻重新计首波', () => {
+    const { k, td } = make({ baseX: 4, lives: 3, firstWaveDelay: 2, waveInterval: 100, gold: 20, towerCost: 10 });
+    k.tick(2); // 第 1 波：2+1=3 只，同 tick 走到 x=2
+    td.placeTower(0, 0);
+    k.tick(2); // 走到 x=4 全漏，命 3→0，over
+    expect(td.state().over).toBe(true);
+    expect(td.towers()).toHaveLength(1);
+
+    k.command('tdReset');
+    expect(td.state()).toMatchObject({ wave: 0, lives: 3, gold: 20, score: 0, over: false, nextWaveAt: k.state.time + 2 });
+    expect(td.enemies()).toHaveLength(0);
+    expect(td.towers()).toHaveLength(0);
+    k.tick(1); // 还没到新首波时刻
+    expect(td.state().wave).toBe(0);
+    k.tick(1); // 到点重新开第 1 波
+    expect(td.state().wave).toBe(1);
+  });
+
   it('确定性 + 快照续跑逐位一致', () => {
     const mk = () => [createTowerDefenseModule({ firstWaveDelay: 1, waveInterval: 2, gold: 40 })];
     const drive = (k: Kernel) => {

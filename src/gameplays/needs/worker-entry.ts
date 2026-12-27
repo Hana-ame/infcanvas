@@ -1,5 +1,5 @@
 /**
- * gameplays/needs/worker-entry.ts —— 演示世界（抽卡 + 棋子 + 库存 + 世界 + 需求 + 采集）的 worker 入口。
+ * gameplays/needs/worker-entry.ts —— 演示世界（抽卡 + 棋子 + 库存 + 世界 + 需求 + 采集 + 塔防）的 worker 入口。
  *
  * worker 里不能传模块对象（函数不能 structuredClone）→ 只传入口文件 + JSON 配置，worker 侧自己重建同构模块：
  * default 导出 ({ shardId, config }) => GameplayModule[]。
@@ -10,6 +10,7 @@ import { createCardDrawModule } from '../card-draw';
 import { createGatheringModule, type GatheringOptions } from '../gathering';
 import { createPawnModule } from '../pawn';
 import { createStockpileModule, type StockpileOptions } from '../stockpile';
+import { createTowerDefenseModule, type TowerDefenseOptions } from '../tower-defense';
 import { createWorldModule, type WorldOptions } from '../world';
 import { createNeedsModule, type NeedsOptions } from './index';
 
@@ -19,6 +20,7 @@ export interface PlayConfig {
   stockpile?: StockpileOptions;
   world?: WorldOptions;
   gathering?: GatheringOptions;
+  towerDefense?: TowerDefenseOptions;
 }
 
 export default function needsWorkerEntry(ctx: { shardId: string | null; config: unknown }): GameplayModule[] {
@@ -30,5 +32,6 @@ export default function needsWorkerEntry(ctx: { shardId: string | null; config: 
     createWorldModule(cfg?.world ?? {}),
     createNeedsModule(cfg?.needs ?? {}),
     createGatheringModule(cfg?.gathering ?? {}),
+    createTowerDefenseModule(cfg?.towerDefense ?? {}),
   ];
 }

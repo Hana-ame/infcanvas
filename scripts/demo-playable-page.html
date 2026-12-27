@@ -45,6 +45,14 @@
     background: var(--accent); color: #06231f; border: none; font-weight: 700;
   }
   .controls button:hover { filter: brightness(1.1); }
+  .controls button.ghost { background: var(--panel2); color: var(--text); border: 1px solid var(--line); font-weight: 600; }
+  .controls button:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
+  .td { background: var(--panel2); border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; margin-bottom: 10px; }
+  .td-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .td-head b { font-size: 14px; color: var(--warn); }
+  .td-map { display: block; width: 100%; height: auto; background: #0e1626; border: 1px solid #22304a; border-radius: 9px; cursor: crosshair; touch-action: manipulation; }
+  .td-map text { font-family: inherit; user-select: none; pointer-events: none; }
+  .td-hint { color: var(--muted); font-size: 12px; margin: 5px 0 0; }
   .empty { color: var(--muted); font-size: 13px; padding: 14px 4px; }
   .pawn { background: var(--panel2); border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; margin-bottom: 10px; }
   .pawn-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
@@ -68,7 +76,7 @@
 <body>
 <header>
   <h1>infcanvas v4 · 本地单权威可玩演示</h1>
-  <p class="sub">服务器是真的：Node 里跑的 WebSocket 权威服务（单权威），分区 A/B 各在自己的线程里算；下面每个分区里有老鼠，它会自己抽卡过日子——饿了想吃、困了想睡。这页是浏览器里的前端：收下服务器发来的全量快照起一份本地副本，把服务器每回合用过的命令重放一遍，算出自己的校验码跟服务器比对。</p>
+  <p class="sub">服务器是真的：Node 里跑的 WebSocket 权威服务（单权威），分区 A/B 各在自己的线程里算；每个分区里同一套引擎叠了七个玩法插件——殖民地的老鼠会自己抽卡过日子（饿了想吃、困了想睡），旁边还独立跑着一局塔防（互不依赖）。这页是浏览器里的前端：收下服务器发来的全量快照起一份本地副本，把服务器每回合用过的命令重放一遍，算出自己的校验码跟服务器比对。</p>
   <div class="statusbar">
     <span class="pill" id="conn">连接中…</span>
     <span class="muted" id="wsurl"></span>
@@ -94,6 +102,7 @@ var V4 = (() => {
   var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
   var __getOwnPropNames = Object.getOwnPropertyNames;
   var __hasOwnProp = Object.prototype.hasOwnProperty;
+  var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
   var __export = (target, all) => {
     for (var name in all)
       __defProp(target, name, { get: all[name], enumerable: true });
@@ -107,16 +116,27 @@ var V4 = (() => {
     return to;
   };
   var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+  var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
 
   // .tmp-entry.ts
   var tmp_entry_exports = {};
   __export(tmp_entry_exports, {
+    CARD_DRAW_MODULE_ID: () => CARD_DRAW_MODULE_ID,
     Cluster: () => Cluster,
+    GATHERING_MODULE_ID: () => GATHERING_MODULE_ID,
     HANDOFF_COMMAND: () => HANDOFF_COMMAND,
     HANDOFF_KIND: () => HANDOFF_KIND,
     ID_STRIDE: () => ID_STRIDE,
     Kernel: () => Kernel,
+    NEEDS_MODULE_ID: () => NEEDS_MODULE_ID,
     PATCH_REMOVE: () => PATCH_REMOVE,
+    PAWN_MODULE_ID: () => PAWN_MODULE_ID,
+    STOCKPILE_MODULE_ID: () => STOCKPILE_MODULE_ID,
+    STOCK_FOOD: () => STOCK_FOOD,
+    STOCK_WOOD: () => STOCK_WOOD,
+    TOWER_DEFENSE_MODULE_ID: () => TOWER_DEFENSE_MODULE_ID,
+    WORLD_MODULE_ID: () => WORLD_MODULE_ID,
+    clamp100: () => clamp100,
     compareHashes: () => compareHashes,
     createCardDrawModule: () => createCardDrawModule,
     createGatheringModule: () => createGatheringModule,
@@ -124,6 +144,7 @@ var V4 = (() => {
     createNeedsModule: () => createNeedsModule,
     createPawnModule: () => createPawnModule,
     createStockpileModule: () => createStockpileModule,
+    createTowerDefenseModule: () => createTowerDefenseModule,
     createWorldModule: () => createWorldModule,
     deriveShardSeed: () => deriveShardSeed,
     entityRndStream: () => entityRndStream,
@@ -131,8 +152,11 @@ var V4 = (() => {
     getNeeds: () => getNeeds,
     getPawn: () => getPawn,
     getStockpile: () => getStockpile,
+    getTowerDefense: () => getTowerDefense,
     getWorld: () => getWorld,
     hashValue: () => hashValue,
+    needsDecayTask: () => needsDecayTask,
+    posOf: () => posOf,
     randStream: () => randStream,
     stableStringify: () => stableStringify,
     statelessRand: () => statelessRand
@@ -223,24 +247,24 @@ var V4 = (() => {
   // src/engine/kernel.ts
   var HANDOFF_KIND = "__handoff";
   var Kernel = class _Kernel {
-    state;
-    /** id → 实体（state.entities 的索引，随 spawn/despawn 维护；读档构造时重建） */
-    byId = /* @__PURE__ */ new Map();
-    systems = [];
-    systemOrder = null;
-    systemBatches = null;
-    commands = /* @__PURE__ */ new Map();
-    messageHandlers = /* @__PURE__ */ new Map();
-    despawnHooks = [];
-    spawnHooks = /* @__PURE__ */ new Map();
-    extensionBuckets = /* @__PURE__ */ new Map();
-    signalHandlers = /* @__PURE__ */ new Map();
-    apis = /* @__PURE__ */ new Map();
-    mounted = [];
-    modulesById = /* @__PURE__ */ new Map();
-    parallelTasks = /* @__PURE__ */ new Map();
-    executor;
     constructor(opts) {
+      __publicField(this, "state");
+      /** id → 实体（state.entities 的索引，随 spawn/despawn 维护；读档构造时重建） */
+      __publicField(this, "byId", /* @__PURE__ */ new Map());
+      __publicField(this, "systems", []);
+      __publicField(this, "systemOrder", null);
+      __publicField(this, "systemBatches", null);
+      __publicField(this, "commands", /* @__PURE__ */ new Map());
+      __publicField(this, "messageHandlers", /* @__PURE__ */ new Map());
+      __publicField(this, "despawnHooks", []);
+      __publicField(this, "spawnHooks", /* @__PURE__ */ new Map());
+      __publicField(this, "extensionBuckets", /* @__PURE__ */ new Map());
+      __publicField(this, "signalHandlers", /* @__PURE__ */ new Map());
+      __publicField(this, "apis", /* @__PURE__ */ new Map());
+      __publicField(this, "mounted", []);
+      __publicField(this, "modulesById", /* @__PURE__ */ new Map());
+      __publicField(this, "parallelTasks", /* @__PURE__ */ new Map());
+      __publicField(this, "executor");
       this.executor = opts.executor ?? null;
       this.state = opts.state ?? createKernelState(opts.seed ?? 1);
       for (const e of this.state.entities) this.byId.set(e.id, e);
@@ -750,21 +774,21 @@ var V4 = (() => {
     return a.seq - b.seq;
   }
   var Cluster = class _Cluster {
-    seed;
-    /** 全部 shard id（按 id 字典序固定：与 shards 传入顺序无关） */
-    shardIds;
-    kernels = /* @__PURE__ */ new Map();
-    specs = /* @__PURE__ */ new Map();
-    /** 已路由、待下个 tick 起点灌进 inbox（每个 shard 的数组按 (from, seq) 排好序） */
-    pending = /* @__PURE__ */ new Map();
-    /** 未到 tick 的命令（按 (tick, seq) 排序） */
-    queue = [];
-    /** 已应用命令日志（append-only） */
-    commandLog = [];
-    _tick = 0;
-    _droppedStale = 0;
-    nextHandoffSeq = HANDOFF_SEQ_BASE;
     constructor(opts) {
+      __publicField(this, "seed");
+      /** 全部 shard id（按 id 字典序固定：与 shards 传入顺序无关） */
+      __publicField(this, "shardIds");
+      __publicField(this, "kernels", /* @__PURE__ */ new Map());
+      __publicField(this, "specs", /* @__PURE__ */ new Map());
+      /** 已路由、待下个 tick 起点灌进 inbox（每个 shard 的数组按 (from, seq) 排好序） */
+      __publicField(this, "pending", /* @__PURE__ */ new Map());
+      /** 未到 tick 的命令（按 (tick, seq) 排序） */
+      __publicField(this, "queue", []);
+      /** 已应用命令日志（append-only） */
+      __publicField(this, "commandLog", []);
+      __publicField(this, "_tick", 0);
+      __publicField(this, "_droppedStale", 0);
+      __publicField(this, "nextHandoffSeq", HANDOFF_SEQ_BASE);
       this.seed = opts.seed >>> 0;
       const ids = opts.shards.map((s) => s.id);
       if (new Set(ids).size !== ids.length) throw new Error(`shard id \u91CD\u590D\uFF1A${ids.join(", ")}`);
@@ -1725,6 +1749,165 @@ var V4 = (() => {
       }
     };
   }
+
+  // src/gameplays/tower-defense/index.ts
+  var TOWER_DEFENSE_MODULE_ID = "tower-defense";
+  var DEFAULTS3 = {
+    baseX: 12,
+    lives: 10,
+    gold: 20,
+    waveInterval: 8,
+    firstWaveDelay: 2,
+    towerCost: 10,
+    towerRange: 4,
+    towerDamage: 2,
+    towerCooldown: 0.5,
+    enemySpeed: 1,
+    enemyBaseHp: 2,
+    enemyBaseCount: 2,
+    enemySpacing: 0.8
+  };
+  function getTowerDefense(k) {
+    return k.api(TOWER_DEFENSE_MODULE_ID);
+  }
+  function createTowerDefenseModule(opts = {}) {
+    const cfg = { ...DEFAULTS3, ...opts };
+    return {
+      id: TOWER_DEFENSE_MODULE_ID,
+      setup(k) {
+        const state = k.slice(TOWER_DEFENSE_MODULE_ID, () => ({
+          wave: 0,
+          lives: cfg.lives,
+          gold: cfg.gold,
+          score: 0,
+          nextWaveAt: cfg.firstWaveDelay,
+          over: false
+        }));
+        function spawnEnemy(o = {}) {
+          const wave = o.wave ?? state.wave;
+          const hp = o.hp ?? cfg.enemyBaseHp + wave;
+          return k.spawn("tdEnemy", {
+            x: o.x ?? 0,
+            y: o.y ?? 0,
+            hp,
+            maxHp: hp,
+            speed: o.speed ?? cfg.enemySpeed,
+            reward: o.reward ?? 1,
+            wave
+          });
+        }
+        function placeTower(x, y) {
+          if (state.over) return null;
+          if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+          if (state.gold < cfg.towerCost) return null;
+          state.gold -= cfg.towerCost;
+          return k.spawn("tdTower", {
+            x,
+            y,
+            range: cfg.towerRange,
+            damage: cfg.towerDamage,
+            cooldown: cfg.towerCooldown,
+            cdLeft: 0
+          });
+        }
+        function reset() {
+          for (const e of [...k.entities("tdEnemy")]) k.despawn(e.id);
+          for (const t of [...k.entities("tdTower")]) k.despawn(t.id);
+          state.wave = 0;
+          state.lives = cfg.lives;
+          state.gold = cfg.gold;
+          state.score = 0;
+          state.nextWaveAt = k.state.time + cfg.firstWaveDelay;
+          state.over = false;
+        }
+        const waveSys = {
+          id: "tower-defense.wave.sys",
+          update(kk) {
+            if (state.over) return;
+            const now = kk.state.time;
+            if (now < state.nextWaveAt) return;
+            state.wave += 1;
+            const count = cfg.enemyBaseCount + state.wave;
+            for (let i = 0; i < count; i++) {
+              spawnEnemy({ x: 0, y: (i - (count - 1) / 2) * cfg.enemySpacing, wave: state.wave });
+            }
+            state.nextWaveAt = now + cfg.waveInterval;
+          }
+        };
+        const towerSys = {
+          id: "tower-defense.tower.sys",
+          after: ["tower-defense.wave.sys"],
+          update(kk, dt) {
+            if (state.over) return;
+            for (const t of kk.entities("tdTower")) {
+              const cdLeft = Math.max(0, Number(t.cdLeft) - dt);
+              t.cdLeft = cdLeft;
+              if (cdLeft > 0) continue;
+              const tx = Number(t.x);
+              const ty = Number(t.y);
+              const range = Number(t.range);
+              let target = null;
+              let bestD = Infinity;
+              for (const e of kk.entities("tdEnemy")) {
+                const d = Math.hypot(Number(e.x) - tx, Number(e.y) - ty);
+                if (d > range) continue;
+                if (d < bestD || d === bestD && target !== null && e.id < target.id) {
+                  bestD = d;
+                  target = e;
+                }
+              }
+              if (!target) continue;
+              const hp = Number(target.hp) - Number(t.damage);
+              target.hp = hp;
+              t.cdLeft = Number(t.cooldown);
+              if (hp <= 0) {
+                state.gold += Number(target.reward);
+                state.score += Number(target.reward);
+                kk.despawn(target.id);
+              }
+            }
+          }
+        };
+        const moveSys = {
+          id: "tower-defense.move.sys",
+          after: ["tower-defense.wave.sys"],
+          update(kk, dt) {
+            if (state.over) return;
+            for (const e of kk.entities("tdEnemy")) {
+              const x = Number(e.x) + Number(e.speed) * dt;
+              e.x = x;
+              if (x >= cfg.baseX) {
+                kk.despawn(e.id);
+                state.lives = Math.max(0, state.lives - 1);
+                if (state.lives === 0) {
+                  state.over = true;
+                  return;
+                }
+              }
+            }
+          }
+        };
+        k.addSystem(waveSys);
+        k.addSystem(towerSys);
+        k.addSystem(moveSys);
+        k.onCommand("tdPlaceTower", (_kk, args) => {
+          const x = Number(args.x);
+          const y = Number(args.y);
+          if (Number.isFinite(x) && Number.isFinite(y)) placeTower(x, y);
+        });
+        k.onCommand("tdReset", () => reset());
+        const api = {
+          state: () => ({ ...state }),
+          placeTower,
+          reset,
+          spawnEnemy,
+          enemies: () => k.entities("tdEnemy"),
+          towers: () => k.entities("tdTower")
+        };
+        k.provide(TOWER_DEFENSE_MODULE_ID, api);
+      }
+    };
+  }
   return __toCommonJS(tmp_entry_exports);
 })();
 </script>
@@ -1738,6 +1921,10 @@ var V4 = (() => {
   var shardIds = cfg.shardIds || ['A', 'B'];
   var replica = null;
   var dt = cfg.dt || 1;
+  var tdCfg = cfg.towerDefense || {};
+  var tdBaseX = typeof tdCfg.baseX === 'number' ? tdCfg.baseX : 12;
+  var tdCost = typeof tdCfg.towerCost === 'number' ? tdCfg.towerCost : 10;
+  var TD_SLOTS = [[5, 2], [5, -2], [8, 2], [8, -2], [3, 2], [3, -2]];
   var checks = 0;
   var lastCheck = null;
   var nextCmdId = 1;
@@ -1765,6 +1952,7 @@ var V4 = (() => {
           V4.createWorldModule(cfg.world || {}),
           V4.createNeedsModule(cfg.needs || {}),
           V4.createGatheringModule(cfg.gathering || {}),
+          V4.createTowerDefenseModule(tdCfg),
         ],
       };
     });
@@ -1840,6 +2028,56 @@ var V4 = (() => {
       '<span class="nval">' + Math.round(v) + '</span></div>';
   }
 
+  function tdX(x) { return (x + 1) * 40; }
+  function tdY(y) { return 120 - y * 30; }
+
+  function renderTowerDefense(k, sid) {
+    var td = V4.getTowerDefense(k);
+    var st = td.state();
+    var towers = td.towers();
+    var enemies = td.enemies();
+    var h = '<div class="td"><div class="td-head"><b>塔防（独立玩法插件）</b>' +
+      '<span class="chip">第 ' + st.wave + ' 波</span>' +
+      '<span class="chip">生命 ' + st.lives + '</span>' +
+      '<span class="chip">金币 ' + st.gold + '</span>' +
+      '<span class="chip">分数 ' + st.score + '</span></div>';
+    h += '<svg class="td-map" data-td-shard="' + sid + '" viewBox="0 0 560 240" role="img" aria-label="塔防战场">';
+    h += '<rect x="0" y="0" width="560" height="240" fill="#0e1626"/>';
+    for (var gy = -3; gy <= 3; gy++) {
+      var gyPx = tdY(gy);
+      h += '<line x1="0" y1="' + gyPx + '" x2="560" y2="' + gyPx + '" stroke="#17233a" stroke-width="1"/>';
+    }
+    var spawnPx = tdX(0);
+    var basePx = tdX(tdBaseX);
+    h += '<line x1="' + spawnPx + '" y1="0" x2="' + spawnPx + '" y2="240" stroke="#60a5fa" stroke-width="2" stroke-dasharray="5 5"/>' +
+      '<text x="' + (spawnPx + 5) + '" y="15" fill="#60a5fa" font-size="11">出怪口</text>' +
+      '<line x1="' + basePx + '" y1="0" x2="' + basePx + '" y2="240" stroke="#f87171" stroke-width="2"/>' +
+      '<text x="' + (basePx + 5) + '" y="15" fill="#f87171" font-size="11">基地</text>';
+    towers.forEach(function (t) {
+      var tx = tdX(Number(t.x));
+      var ty = tdY(Number(t.y));
+      var r = Number(t.range);
+      h += '<ellipse cx="' + tx + '" cy="' + ty + '" rx="' + (r * 40) + '" ry="' + (r * 30) + '" fill="rgba(45,212,191,0.05)" stroke="rgba(45,212,191,0.35)" stroke-width="1"/>' +
+        '<rect x="' + (tx - 8) + '" y="' + (ty - 8) + '" width="16" height="16" rx="3" fill="#2dd4bf" stroke="#0b111c" stroke-width="1"/>' +
+        '<text x="' + tx + '" y="' + (ty + 4) + '" fill="#06231f" font-size="11" font-weight="700" text-anchor="middle">塔</text>';
+    });
+    enemies.forEach(function (e) {
+      var ex = tdX(Number(e.x));
+      var ey = tdY(Number(e.y));
+      var hp = Math.max(0, Math.round(Number(e.hp)));
+      h += '<circle cx="' + ex + '" cy="' + ey + '" r="10" fill="#f87171" stroke="#7f1d1d" stroke-width="1"/>' +
+        '<text x="' + ex + '" y="' + (ey + 4) + '" fill="#fff" font-size="10" font-weight="700" text-anchor="middle">' + hp + '</text>';
+    });
+    if (st.over) {
+      h += '<rect x="0" y="0" width="560" height="240" fill="rgba(11,17,28,0.74)"/>' +
+        '<text x="280" y="126" fill="#f87171" font-size="20" font-weight="700" text-anchor="middle">游戏结束 · 点「重开塔防」再来一局</text>';
+    } else if (st.wave === 0 && enemies.length === 0) {
+      h += '<text x="280" y="125" fill="#97a7c6" font-size="13" text-anchor="middle">第一波马上来，先点地图造塔</text>';
+    }
+    h += '</svg><p class="td-hint">点战场任意位置造一座塔（花 ' + tdCost + ' 金币）——敌人从左边出怪口走到右边基地，漏一只扣 1 生命；塔会自动打射程内最近的敌人。</p></div>';
+    return { html: h, state: st };
+  }
+
   function render() {
     if (!replica) return;
     var hashes = replica.hashes();
@@ -1862,6 +2100,8 @@ var V4 = (() => {
       var cd = V4.getCardDraw(k);
       var nd = V4.getNeeds(k);
       var pawns = k.entities('pawn');
+      var tdView = renderTowerDefense(k, sid);
+      var canPlaceTower = !tdView.state.over && tdView.state.gold >= tdCost;
       html += '<section class="shard">' +
         '<div class="shard-head"><h2>分区 ' + sid + '</h2>' +
         '<span class="chip">存粮 ' + Math.round(nd.food()) + ' 份</span>' +
@@ -1870,7 +2110,10 @@ var V4 = (() => {
         '<div class="controls">' +
         '<button type="button" data-act="spawn" data-shard="' + sid + '">＋ 生成一只鼠</button>' +
         '<button type="button" data-act="food" data-shard="' + sid + '">＋ 撒 5 份存粮</button>' +
+        '<button type="button" data-act="td" data-shard="' + sid + '"' + (canPlaceTower ? '' : ' disabled') + '>＋ 造一座塔（' + tdCost + ' 金币）</button>' +
+        '<button type="button" class="ghost" data-act="td-reset" data-shard="' + sid + '">↻ 重开塔防</button>' +
         '</div>';
+      html += tdView.html;
       var feats = V4.getWorld(k).features();
       if (feats.length) {
         html += '<div class="empty">资源点：' + feats.map(function (f) {
@@ -1910,14 +2153,39 @@ var V4 = (() => {
   el('shards').addEventListener('click', function (ev) {
     var t = ev.target;
     if (!t || !t.getAttribute) return;
+    var tdSvg = t.closest ? t.closest('svg[data-td-shard]') : null;
+    if (tdSvg) {
+      var sid = tdSvg.getAttribute('data-td-shard');
+      var rect = tdSvg.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        var px = (ev.clientX - rect.left) / rect.width * 560;
+        var py = (ev.clientY - rect.top) / rect.height * 240;
+        var wx = Math.round((px / 40 - 1) * 2) / 2;
+        var wy = Math.round((120 - py) / 30 * 2) / 2;
+        wx = Math.max(-0.5, Math.min(tdBaseX - 0.5, wx));
+        wy = Math.max(-3.5, Math.min(3.5, wy));
+        send('tdPlaceTower', { x: wx, y: wy }, sid);
+      }
+      return;
+    }
     var act = t.getAttribute('data-act');
     if (!act) return;
-    var sid = t.getAttribute('data-shard');
+    var shardId = t.getAttribute('data-shard');
     if (act === 'spawn') {
       spawnSeq++;
-      send('spawnPawn', { name: '鼠' + sid + spawnSeq }, sid);
+      send('spawnPawn', { name: '鼠' + shardId + spawnSeq }, shardId);
     } else if (act === 'food') {
-      send('addFood', { n: 5 }, sid);
+      send('addFood', { n: 5 }, shardId);
+    } else if (act === 'td') {
+      var k = replica && replica.kernel(shardId);
+      if (!k) return;
+      var td = V4.getTowerDefense(k);
+      var n = td.towers().length;
+      var ring = Math.floor(n / TD_SLOTS.length);
+      var slot = TD_SLOTS[n % TD_SLOTS.length];
+      send('tdPlaceTower', { x: slot[0] + ring * 0.5, y: slot[1] }, shardId);
+    } else if (act === 'td-reset') {
+      send('tdReset', {}, shardId);
     }
   });
 

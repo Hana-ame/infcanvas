@@ -10,7 +10,7 @@
  *      tower-defense.wave.sys   到点自动开下一波（数量/血量随波数增长）
  *      tower-defense.tower.sys  塔冷却好了就打射程内最近敌人（平手取 id 小；打死得金币+分数）
  *      tower-defense.move.sys   敌人沿 +x 走，走到 baseX 漏怪扣 1 命；命扣光 = over
- *  - 命令 `tdPlaceTower` { x, y }（花金币造塔）；其余调试/测试口走 API（placeTower / spawnEnemy / state）。
+ *  - 命令 `tdPlaceTower` { x, y }（花金币造塔）、`tdReset`（清场重开一局）；其余调试/测试口走 API（reset / placeTower / spawnEnemy / state）。
  *  - 全同步、全确定性（不读墙钟、不用 Math.random）；快照续跑 / 多副本对账逐位一致。
  */
 import type { Entity, GameplayModule, Kernel, SystemDef } from '../../engine';
@@ -71,7 +71,10 @@ export interface TowerDefenseApi {
   /** 当前状态副本（改它不影响内部） */
   state(): TowerDefenseState;
   /** 花金币造塔；钱不够 / 已结束 / 坐标非法 → null */
+  /** 造塔 */
   placeTower(x: number, y: number): Entity | null;
+  /** 清场重开一局：清掉所有敌人和塔，波数/生命/金币/分数复原，首波从当前时刻 + firstWaveDelay 重新计时 */
+  reset(): void;
   /** 生成一个敌人（缺省按当前波数取值；测试 / 外部玩法调用口） */
   spawnEnemy(opts?: SpawnEnemyOptions): Entity;
   enemies(): readonly Entity[];
@@ -141,6 +144,17 @@ export function createTowerDefenseModule(opts: TowerDefenseOptions = {}): Gamepl
           cooldown: cfg.towerCooldown,
           cdLeft: 0,
         });
+      }
+
+      function reset(): void {
+        for (const e of [...k.entities('tdEnemy')]) k.despawn(e.id);
+        for (const t of [...k.entities('tdTower')]) k.despawn(t.id);
+        state.wave = 0;
+        state.lives = cfg.lives;
+        state.gold = cfg.gold;
+        state.score = 0;
+        state.nextWaveAt = k.state.time + cfg.firstWaveDelay;
+        state.over = false;
       }
 
       // ---- 系统 1：波次（到点自动开波：数量 = base + wave，血量 = baseHp + wave） ----
@@ -220,16 +234,18 @@ export function createTowerDefenseModule(opts: TowerDefenseOptions = {}): Gamepl
       k.addSystem(towerSys);
       k.addSystem(moveSys);
 
-      // 命令：造塔（网络 / Sequencer 白名单用；坐标非法或钱不够静默忽略）
+      // 命令：造塔 / 重开一局（网络 / Sequencer 白名单用；坐标非法或钱不够静默忽略）
       k.onCommand('tdPlaceTower', (_kk, args) => {
         const x = Number(args.x);
         const y = Number(args.y);
         if (Number.isFinite(x) && Number.isFinite(y)) placeTower(x, y);
       });
+      k.onCommand('tdReset', () => reset());
 
       const api: TowerDefenseApi = {
         state: () => ({ ...state }),
         placeTower,
+        reset,
         spawnEnemy,
         enemies: () => k.entities('tdEnemy'),
         towers: () => k.entities('tdTower'),

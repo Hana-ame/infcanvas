@@ -119,14 +119,14 @@ describe('gameplays/gathering —— 采野果 / 砍树（磁铁范式）', () =
     expect(cd.cardWeight(e.id, 'gather_berry')).toBeCloseTo(10 * 0.5, 9);
   });
 
-  it('worker 入口六件套 + 确定性 + 快照续跑：同 seed 两次运行逐字相同，存档续跑 ≡ 直跑', async () => {
+  it('worker 入口七件套（含塔防）+ 确定性 + 快照续跑：同 seed 两次运行逐字相同，存档续跑 ≡ 直跑', async () => {
     const cfg = {
       needs: { initialNeeds: { food: 40, rest: 60, mood: 60, san: 80 } },
       stockpile: { initial: { food: 1 } },
       world: { initialFeatures: [{ type: 'berry', x: 4, y: 0, amount: 3 }, { type: 'berry', x: -5, y: 2, amount: 2 }, { type: 'tree', x: 3, y: 4, amount: 3 }] },
     };
     const ids = needsWorkerEntry({ shardId: null, config: cfg }).map((m) => m.id).sort();
-    expect(ids).toEqual(['card-draw', 'gathering', 'needs', 'pawn', 'stockpile', 'world']);
+    expect(ids).toEqual(['card-draw', 'gathering', 'needs', 'pawn', 'stockpile', 'tower-defense', 'world']);
 
     const build = () => Kernel.create({ seed: 77, modules: needsWorkerEntry({ shardId: null, config: cfg }) });
     const seedWorld = (k: Kernel) => {
